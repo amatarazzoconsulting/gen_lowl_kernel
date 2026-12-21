@@ -1,20 +1,18 @@
-```python
 #!/usr/bin/env python3
 """
-gen_lowl.py v0.3.0 -- YAML-driven kernel factory for the LOWL language (NEBULA OS).
-Schema: genlowl/v1. Target: Intel x86-64 long mode. Compiler: lowlc.py.
+gen_lowl.py v0.4.0 -- NEBULA OS kernel factory (LOWL / Intel x86-64).
+Schema: genlowl/v1. Compiler: lowlc.py. Companion to gen_kernel / cppux /
+gen_container / genetic_cipher(gcgen) / gen_webserver.
 
-Phases emitted:
-  A  context switch + preemption, paging + address spaces
-  B  VFS + block layer + ramfs, POSIX wired to VFS
-  C  PCI enumeration + virtio-blk + drvblob adapter loader
-  D  net (eth/ARP/IPv4/UDP/TCP-lite) + TLS(genetic_cipher) + secure boot + sandbox
-  E  SMP/APIC + KMS framebuffer + service supervisor
+Integrated pipeline:
+  sources -> emit LOWL+glue -> lowlc -> nasm -> (ld/cc/llc) -> smoke
+          -> component factories (gen_container/gcgen/gen_desktop/...) -> bundle
 
-Boot lanes: long64 (BIOS->long mode), hosted (Linux process CI), multiboot2 (exp).
-Generated LOWL stays in lowlc v2.1.0's implemented subset; privileged/indirect
-work lives in NASM glue resolved against kernel.asm labels (no compiler edits).
-MIT License. Companion to gen_kernel / cppux / gcgen / genetic_cipher.
+Execution modes: aot | vm | hybrid  (system-wide and per service/app).
+Kernel implementation kinds: lowl | llvm | msil | jvm | hybrid.
+Runtime lanes: native | llvm | msil | jvm (hosted personalities for tiers 2/3).
+Sources: local | repos | proprietary(license-gated) | cloud(s3/gcs/azure).
+MIT License.
 """
 from __future__ import annotations
 import argparse, csv, hashlib, json, os, re, shutil, struct, subprocess, sys
@@ -25,43 +23,59 @@ try:
 except ImportError:
     sys.exit("gen_lowl: pip install pyyaml")
 
-SCHEMA = "genlowl/v1"; TOOL_VERSION = "0.3.0"
-CAPS = ["fs.read","fs.write","fs.exec","net.client","net.server","dev.io","fb.map",
-        "input.read","proc.spawn","proc.manage","sys.admin","crypto.use","data.query",
-        "ai.telemetry","ipc.send","ipc.recv","mem.map","drv.load"]
-CAP_BIT = {c: 1 << i for i, c in enumerate(CAPS)}
+SCHEMA="genlowl/v1"; TOOL_VERSION="0.4.0"
+CAPS=["fs.read","fs.write","fs.exec","net.client","net.server","dev.io","fb.map",
+      "input.read","proc.spawn","proc.manage","sys.admin","crypto.use","data.query",
+      "ai.telemetry","ipc.send","ipc.recv","mem.map","drv.load","vm.exec"]
+CAP_BIT={c:1<<i for i,c in enumerate(CAPS)}
+RUNTIME_KINDS=["native","llvm","msil","jvm"]
+EXEC_MODES=["aot","vm","hybrid"]
+IMPL_KINDS=["lowl","llvm","msil","jvm","hybrid"]
 
-def cap_mask(names):
-    m = 0
-    for n in names:
+def cap_mask(ns):
+    m=0
+    for n in ns:
         if n not in CAP_BIT: raise GenLowlError(f"unknown capability '{n}'")
-        m |= CAP_BIT[n]
+        m|=CAP_BIT[n]
     return m
 
-PROFILES = {
- "minimal": {"desc":"Smallest bootable kernel.","kernel":{"scheduler":"priority_rr","tick_hz":100,"posix":False,"bringup":"minimal"},"display":{"server":"headless"},"security":{"dormancy":{"idle_seconds":0}}},
- "desktop": {"desc":"cppux desktop, POSIX, full bring-up.","kernel":{"scheduler":"priority_rr","tick_hz":1000,"posix":True,"bringup":"full","preempt":True},"display":{"server":"cppux"},"security":{"quotas":{"default":{"cpu_pct":50,"mem_mb":512,"disk_mb":8192}}},"services":[{"name":"cppux","tier":2,"caps":["fb.map","input.read","proc.spawn"]},{"name":"gencontainer","tier":2,"caps":["fs.read","fs.write","data.query"]}]},
- "server": {"desc":"Headless service host, strict quotas.","kernel":{"scheduler":"priority_rr","tick_hz":1000,"posix":True,"bringup":"full","preempt":True},"display":{"server":"headless"},"security":{"dormancy":{"idle_seconds":120,"action":"freeze"},"quotas":{"default":{"cpu_pct":25,"mem_mb":256,"disk_mb":4096}}},"services":[{"name":"gencontainer","tier":2,"caps":["fs.read","fs.write","data.query","net.server"]},{"name":"gen_webserver","tier":2,"caps":["net.server","fs.read","data.query"]}]},
- "gaming": {"desc":"Low-latency, AVX, GPU slot.","kernel":{"scheduler":"priority_rr","tick_hz":2000,"posix":True,"bringup":"full","preempt":True},"target":{"simd":"avx"},"display":{"server":"cppux"},"security":{"quotas":{"default":{"cpu_pct":80,"mem_mb":4096,"disk_mb":65536}}},"services":[{"name":"cppux","tier":2,"caps":["fb.map","input.read","proc.spawn","dev.io"]}]},
- "robot": {"desc":"EDF real-time, watchdog, telemetry.","kernel":{"scheduler":"edf","tick_hz":1000,"posix":True,"watchdog_ms":500,"bringup":"full","preempt":True},"display":{"server":"headless"},"security":{"dormancy":{"idle_seconds":30,"action":"throttle"}},"services":[{"name":"motion_ctrl","tier":1,"caps":["dev.io"],"priority":250,"deadline_ms":5},{"name":"ai_telemetry","tier":2,"caps":["net.client","ai.telemetry","crypto.use"]},{"name":"speech","tier":2,"caps":["dev.io","net.client","ai.telemetry"]}]},
- "industrial": {"desc":"RT machinery, immutable /system, deny net.","kernel":{"scheduler":"edf","tick_hz":1000,"posix":True,"watchdog_ms":250,"bringup":"full","preempt":True},"display":{"server":"headless"},"security":{"dormancy":{"idle_seconds":60,"action":"revoke"},"directories":[{"path":"/system","mask":"rx","immutable":True},{"path":"/data","mask":"rw","quota_mb":16384}]},"services":[{"name":"plc_bridge","tier":1,"caps":["dev.io"],"priority":255,"deadline_ms":2},{"name":"gencontainer","tier":2,"caps":["fs.read","fs.write","data.query"]},{"name":"ai_telemetry","tier":2,"caps":["net.client","ai.telemetry","crypto.use"]}]},
+PROFILES={
+ "minimal":{"desc":"Smallest bootable kernel.","kernel":{"scheduler":"priority_rr","tick_hz":100,"posix":False,"bringup":"minimal","implementation":"lowl"},"execution":{"mode":"aot"},"display":{"server":"headless"},"security":{"dormancy":{"idle_seconds":0}}},
+ "desktop":{"desc":"cppux desktop, POSIX, hybrid exec.","kernel":{"scheduler":"priority_rr","tick_hz":1000,"posix":True,"bringup":"full","preempt":True,"implementation":"hybrid"},"execution":{"mode":"hybrid","default_runtime":"native"},"display":{"server":"cppux"},"security":{"quotas":{"default":{"cpu_pct":50,"mem_mb":512,"disk_mb":8192}}},"services":[{"name":"cppux","tier":2,"caps":["fb.map","input.read","proc.spawn"],"exec":"aot"},{"name":"gencontainer","tier":2,"caps":["fs.read","fs.write","data.query"],"exec":"hybrid","runtime":"llvm"}]},
+ "server":{"desc":"Headless service host, VM-friendly.","kernel":{"scheduler":"priority_rr","tick_hz":1000,"posix":True,"bringup":"full","preempt":True,"implementation":"hybrid"},"execution":{"mode":"hybrid","default_runtime":"llvm"},"display":{"server":"headless"},"security":{"dormancy":{"idle_seconds":120,"action":"freeze"},"quotas":{"default":{"cpu_pct":25,"mem_mb":256,"disk_mb":4096}}},"services":[{"name":"gencontainer","tier":2,"caps":["fs.read","fs.write","data.query","net.server"],"exec":"vm","runtime":"llvm"},{"name":"gen_webserver","tier":2,"caps":["net.server","fs.read","data.query"],"exec":"vm","runtime":"jvm"}]},
+ "gaming":{"desc":"Low-latency AOT, AVX, GPU.","kernel":{"scheduler":"priority_rr","tick_hz":2000,"posix":True,"bringup":"full","preempt":True,"implementation":"lowl"},"execution":{"mode":"aot"},"target":{"simd":"avx"},"display":{"server":"cppux"},"security":{"quotas":{"default":{"cpu_pct":80,"mem_mb":4096,"disk_mb":65536}}},"services":[{"name":"cppux","tier":2,"caps":["fb.map","input.read","proc.spawn","dev.io"],"exec":"aot"}]},
+ "robot":{"desc":"EDF RT, watchdog, telemetry.","kernel":{"scheduler":"edf","tick_hz":1000,"posix":True,"watchdog_ms":500,"bringup":"full","preempt":True,"implementation":"lowl"},"execution":{"mode":"aot"},"display":{"server":"headless"},"security":{"dormancy":{"idle_seconds":30,"action":"throttle"}},"services":[{"name":"motion_ctrl","tier":1,"caps":["dev.io"],"priority":250,"deadline_ms":5,"exec":"aot"},{"name":"ai_telemetry","tier":2,"caps":["net.client","ai.telemetry","crypto.use"],"exec":"hybrid","runtime":"llvm"},{"name":"speech","tier":2,"caps":["dev.io","net.client","ai.telemetry"],"exec":"vm","runtime":"llvm"}]},
+ "industrial":{"desc":"RT machinery, immutable /system.","kernel":{"scheduler":"edf","tick_hz":1000,"posix":True,"watchdog_ms":250,"bringup":"full","preempt":True,"implementation":"lowl"},"execution":{"mode":"aot"},"display":{"server":"headless"},"security":{"dormancy":{"idle_seconds":60,"action":"revoke"},"directories":[{"path":"/system","mask":"rx","immutable":True},{"path":"/data","mask":"rw","quota_mb":16384}]},"services":[{"name":"plc_bridge","tier":1,"caps":["dev.io"],"priority":255,"deadline_ms":2,"exec":"aot"},{"name":"gencontainer","tier":2,"caps":["fs.read","fs.write","data.query"],"exec":"aot"},{"name":"ai_telemetry","tier":2,"caps":["net.client","ai.telemetry","crypto.use"],"exec":"hybrid","runtime":"llvm"}]},
 }
-DEFAULTS = {
+DEFAULTS={
  "schema":SCHEMA,"name":"lowlkernel","version":"0.1.0","profile":"minimal",
  "target":{"arch":"x86_64","board":"pc64","boot":"long64","cpu":"nehalem","simd":"sse","memory_mb":64,"stack":"0x90000","smp":1},
- "kernel":{"scheduler":"priority_rr","tick_hz":100,"posix":False,"smp":1,"watchdog_ms":0,"max_procs":64,"max_drivers":32,"bringup":"minimal","preempt":False,"paging":True,"quantum_ms":10},
+ "kernel":{"scheduler":"priority_rr","tick_hz":100,"posix":False,"smp":1,"watchdog_ms":0,"max_procs":64,"max_drivers":32,"bringup":"minimal","preempt":False,"paging":True,"quantum_ms":10,"implementation":"lowl"},
+ "execution":{"mode":"aot","default_runtime":"native"},
+ "runtimes":{"lanes":[]},
  "drivers":{"model":"native","devices":[]},
  "display":{"server":"headless","fb":{"width":1024,"height":768,"bpp":32}},
  "security":{"model":"capability","secure_boot":True,"encryption":{"suite":"cnsa2","at_rest":True},"sandbox":{"default":"confined"},"quotas":{"default":{"cpu_pct":50,"mem_mb":512,"disk_mb":4096}},"directories":[{"path":"/","mask":"rx"},{"path":"/system","mask":"rx","immutable":True},{"path":"/home","mask":"rwx","quota_mb":8192}],"dormancy":{"idle_seconds":300,"action":"freeze"}},
  "fs":{"type":"ramfs","mount":[{"path":"/","fs":"ramfs"}]},
  "net":{"enabled":False,"mac":"52:54:00:12:34:56","ip":"10.0.2.15","gw":"10.0.2.2","mask":"255.255.255.0","tls":"genetic_cipher"},
- "services":[],"libraries":{"paths":[],"export":"glob"},"components":[],
- "build":{"optimize":2,"backend":"nasm","lowlc":"lowlc.py","nasm":"nasm","ld":"ld","cc":"cc","sign":{"tool":"none","command":""}},
+ "services":[],
+ "sources":{"local":[],"repos":[],"proprietary":[],"cloud":[]},
+ "factories":{"pipeline":[]},
+ "libraries":{"paths":[],"export":"glob"},"components":[],
+ "build":{"optimize":2,"backend":"nasm","lowlc":"lowlc.py","nasm":"nasm","ld":"ld","cc":"cc","llc":"llc","clang":"clang","sign":{"tool":"none","command":""}},
 }
-SUITES = {
+SUITES={
  "cnsa2":{"sym":"AES-256-GCM","hash":"SHA-384","kem":"ML-KEM-1024","sig":"ML-DSA-87","ecdh":"P-384"},
  "cnsa1":{"sym":"AES-256-GCM","hash":"SHA-384","kem":"ECDH-P384","sig":"ECDSA-P384","ecdh":"P-384"},
  "classic":{"sym":"AES-256-GCM","hash":"SHA-512","kem":"ECDH-P384","sig":"RSA-3072","ecdh":"P-384"},
+}
+# Component-factory presets (command templates; override per definition).
+FACTORY_PRESETS={
+ "gen_container":{"stage":"post","command":"python3 {base}/gen_container/gc_codegen.py --bundle {bundle} --out {workdir}/components"},
+ "gcgen":{"stage":"post","command":"{base}/gcgen seal --manifest {manifest} --out {bundle}/sealed"},
+ "gen_desktop":{"stage":"post","command":"python3 {base}/gen_desktop/cppux-build.py --definition {bundle}/definition.yaml --out {workdir}/desktop"},
+ "gen_webserver":{"stage":"post","command":"python3 {base}/gen_webserver/build.py --bundle {bundle} --out {workdir}/web"},
+ "gen_kernel":{"stage":"pre","command":"python3 {base}/gen_kernel/gen_kernel.py build {bundle}/definition.yaml --out {workdir}/linux"},
 }
 class GenLowlError(Exception): pass
 def deep_merge(b,o):
@@ -101,6 +115,11 @@ class Config:
         if to_int(t["stack"])%16: self._err("stack 16-byte aligned")
         if k["scheduler"] not in ("priority_rr","edf"): self._err("scheduler: priority_rr|edf")
         if k["bringup"] not in ("minimal","full"): self._err("bringup: minimal|full")
+        if k["implementation"] not in IMPL_KINDS: self._err(f"kernel.implementation: {IMPL_KINDS}")
+        if d["execution"]["mode"] not in EXEC_MODES: self._err(f"execution.mode: {EXEC_MODES}")
+        if d["execution"]["default_runtime"] not in RUNTIME_KINDS: self._err("execution.default_runtime invalid")
+        for i,l in enumerate(d["runtimes"]["lanes"]):
+            if l.get("kind") not in RUNTIME_KINDS: self._err(f"runtimes.lanes[{i}].kind invalid")
         if to_int(k["tick_hz"])<1: self._err("tick_hz>=1")
         if k["scheduler"]=="edf" and not to_int(k.get("watchdog_ms",0)): self._warn("EDF without watchdog unsafe for machinery")
         if d["drivers"]["model"] not in ("native","linux_adapter","windows_adapter","hybrid"): self._err("drivers.model invalid")
@@ -114,18 +133,32 @@ class Config:
         for i,r in enumerate(s["directories"]):
             if not str(r.get("path","")).startswith("/"): self._err(f"directories[{i}].path absolute")
         if d["fs"]["type"] not in ("ramfs","ext2","fat32"): self._err("fs.type: ramfs|ext2|fat32")
-        if d["net"]["tls"] not in ("genetic_cipher","none"): self._err("net.tls: genetic_cipher|none")
+        if d["net"]["tls"] not in ("genetic_cipher","none"): self._err("net.tls invalid")
         seen=set()
         for i,sv in enumerate(d["services"]):
             n=sv.get("name")
             if not n or n in seen: self._err(f"services[{i}] missing/dup name")
             seen.add(n)
             if to_int(sv.get("tier",3)) not in (1,2,3): self._err(f"services[{i}].tier 1|2|3")
+            if sv.get("exec","aot") not in EXEC_MODES: self._err(f"services[{i}].exec invalid")
+            if sv.get("runtime","native") not in RUNTIME_KINDS: self._err(f"services[{i}].runtime invalid")
             for c in sv.get("caps",[]):
                 if c not in CAP_BIT: self._err(f"services[{i}] unknown cap '{c}'")
+        for kind in ("local","repos","proprietary","cloud"):
+            for i,src in enumerate(d["sources"].get(kind,[])):
+                if "id" not in src: self._err(f"sources.{kind}[{i}] needs id")
+                if kind=="proprietary" and not src.get("license_accept"): self._warn(f"proprietary source '{src.get('id')}' not license-accepted; will be skipped")
+                if kind=="cloud" and src.get("provider") not in ("s3","gcs","azure"): self._err(f"sources.cloud[{i}].provider: s3|gcs|azure")
+        for i,f in enumerate(d["factories"]["pipeline"]):
+            if isinstance(f,str):
+                if f not in FACTORY_PRESETS: self._err(f"factories.pipeline[{i}] unknown preset '{f}'")
+            elif isinstance(f,dict):
+                if "name" not in f: self._err(f"factories.pipeline[{i}] needs name")
+            else: self._err(f"factories.pipeline[{i}] must be string or mapping")
         if to_int(d["build"]["optimize"]) not in (0,1,2,3): self._err("optimize 0..3")
         if t["boot"]=="multiboot2": self._warn("multiboot2 experimental (needs 32->64 trampoline)")
-        if k["bringup"]=="full" and t["boot"]=="hosted": self._warn("full bring-up arch glue is bare-metal only; hosted skips it")
+        if k["implementation"] in ("msil","jvm") and t["boot"]!="hosted": self._warn(f"{k['implementation']} substrate is a managed scaffold; bare-metal needs the runtime host")
+        if k["bringup"]=="full" and t["boot"]=="hosted": self._warn("full arch glue is bare-metal only; hosted skips it")
         if self.errors: raise GenLowlError("invalid definition:\n  - "+"\n  - ".join(self.errors))
     @property
     def name(self): return self.data["name"]
@@ -133,8 +166,12 @@ class Config:
         out={s["name"]:dict(s) for s in PROFILES[self.profile].get("services",[])}
         disp=self.data["display"]["server"]
         auto={"cppux":["fb.map","input.read","proc.spawn"],"wayland":["fb.map","input.read","dev.io","proc.spawn"],"x11":["fb.map","input.read","dev.io","proc.spawn"]}
-        if disp in auto and disp not in out: out[disp]={"name":disp,"tier":2,"caps":auto[disp]}
+        if disp in auto and disp not in out: out[disp]={"name":disp,"tier":2,"caps":auto[disp],"exec":"aot"}
         for s in self.data["services"]: out[s["name"]]=deep_merge(out.get(s["name"],{}),s)
+        dr=self.data["execution"]["default_runtime"]; em=self.data["execution"]["mode"]
+        for sv in out.values():
+            sv.setdefault("exec","aot" if em=="aot" else "hybrid")
+            sv.setdefault("runtime",dr if sv["exec"] in ("vm","hybrid") else "native")
         return list(out.values())
     def devices_resolved(self):
         m=self.data["drivers"]["model"]; out=[]
@@ -147,6 +184,14 @@ class Config:
             for hit in sorted(self.base.glob(pat)):
                 if hit.is_dir() and hit.name.endswith(".library"): libs.append(hit)
         return libs
+    def factories_resolved(self):
+        out=[]
+        for f in self.data["factories"]["pipeline"]:
+            if isinstance(f,str):
+                p=dict(FACTORY_PRESETS[f]); p["name"]=f; out.append(p)
+            else:
+                base=dict(FACTORY_PRESETS.get(f["name"],{})); base.update(f); out.append(base)
+        return out
 
 def lowl_str(s): return '"'+str(s).replace('\\','\\\\').replace('"','\\"').replace('\n','\\n')+'"'
 def render(t,tok):
@@ -321,6 +366,8 @@ struct Process:
     kstack: u64
     ctx_sp: u64
     page_root: u64
+    exec_mode: u64
+    runtime: u64
     name: string
 static proc_pool: array<Process, @@MAX_PROCS@@>
 static proc_ptrs: array<ptr<Process>, @@MAX_PROCS@@>
@@ -338,7 +385,7 @@ fn proc_init(p: ptr<Process>, pid: u64, uid: u64, name: string, prio: u64, caps:
     p.mem_quota_pages=default_mem_pages; p.mem_used_pages=0
     p.idle_ticks=0; p.deadline=0; p.name=name
     p.kstack=(&kstack_pool[0] as u64)+(pid%@@MAX_PROCS@@)*@@KSTACK_SIZE@@+@@KSTACK_SIZE@@
-    p.ctx_sp=p.kstack; p.page_root=0
+    p.ctx_sp=p.kstack; p.page_root=0; p.exec_mode=0; p.runtime=0
 fn spawn(name: string, uid: u64, prio: u64, caps: u64) -> u64:
     if proc_count>=@@MAX_PROCS@@: return 0
     let p=&proc_pool[proc_count]
@@ -500,99 +547,12 @@ fn driver_read(id: u64, buf: ptr<u8>, len: u64) -> i64:
         if driver_ids[i]==id: return driver_ptrs[i].read(buf,len)
     return DRV_ENODEV
 '''
-LOWL_POSIX=r'''
-fn posix_syscall(num: u64, a1: u64, a2: u64, a3: u64) -> i64:
-    let p=proc_ptrs[current]
-    switch num:
-        case 0:
-            if cap_check(p.caps,CAP_FS_READ)==false: return -13
-            return vfs_read(a1 as i64,a2 as ptr<u8>,a3)
-        case 1:
-            if a1==1 or a1==2:
-                if cap_check(p.caps,CAP_FS_WRITE)==false: return -13
-                let buf=a2 as ptr<u8>
-                for i in 0..a3: kputc(buf[i])
-                return a3 as i64
-            return vfs_write(a1 as i64,a2 as ptr<u8>,a3)
-        case 2:
-            if cap_check(p.caps,CAP_FS_READ)==false: return -13
-            return vfs_open(a1 as ptr<u8>,a2)
-        case 3: return vfs_close(a1 as i64)
-        case 9: return mmap_sys(a1,a2,a3)
-        case 12: return -12
-        case 24:
-            let mut pid=schedule(); return 0
-        case 39: return p.pid as i64
-        case 60: proc_exit(p.pid); let mut pid2=schedule(); return 0
-        case 41: return sock_sys(a1,a2,a3)
-        default: return -38
-'''
-LOWL_DISPLAY=r'''
-struct Framebuffer:
-    addr: u64
-    width: u64
-    height: u64
-    pitch: u64
-    bpp: u64
-static fb: Framebuffer
-static event_ring: array<u64, 256>
-static event_head: u64=0
-static event_tail: u64=0
-fn fb_init():
-    fb.addr=@@FB_ADDR@@; fb.width=@@FB_W@@; fb.height=@@FB_H@@
-    fb.pitch=@@FB_W@@*(@@FB_BPP@@/8); fb.bpp=@@FB_BPP@@
-fn fb_get() -> ptr<Framebuffer>: return &fb
-fn input_push(ev: u64):
-    let n=(event_head+1)%256
-    if n!=event_tail: event_ring[event_head]=ev; event_head=n
-fn input_pop() -> u64:
-    if event_tail==event_head: return 0
-    let e=event_ring[event_tail]; event_tail=(event_tail+1)%256; return e
-'''
-LOWL_WATCHDOG=r'''
-static watchdog_limit: u64=@@WATCHDOG_TICKS@@
-static watchdog_counter: u64=0
-fn watchdog_kick(): watchdog_counter=0
-fn watchdog_tick():
-    if watchdog_limit==0: return
-    watchdog_counter=watchdog_counter+1
-    if watchdog_counter>=watchdog_limit:
-        kprint("[wdog] deadline miss -- reset\n")
-        port_write8(0x64,0xFE); panic("watchdog expired")
-'''
-# ---- Phase A: paging + address spaces (LOWL side; glue does CR3/TLB) ----
-LOWL_PAGING=r'''
-static paging_enabled: u64=0
-static kernel_pml4: u64=0
-fn paging_init():
-    kernel_pml4=mm_alloc_page()
-    if kernel_pml4==0: panic("no page for PML4")
-    memset(kernel_pml4 as ptr<u8>,0,4096)
-    paging_enabled=1
-fn address_space_new() -> u64:
-    let root=mm_alloc_page()
-    if root==0: return 0
-    memset(root as ptr<u8>,0,4096)
-    return root
-fn mmap_sys(addr: u64, len: u64, prot: u64) -> i64:
-    let p=proc_ptrs[current]
-    if cap_check(p.caps,CAP_MEM_MAP)==false: return -13
-    let pages=(len+4095)/4096
-    for i in 0..pages:
-        let a=mm_alloc_for(p)
-        if a==0: return -12
-    return addr as i64
-'''
-# ---- Phase B: VFS + block + ramfs ----
 LOWL_VFS=r'''
-static VFS_MAXFILES: u64=64
-static VFS_MAXNODES: u64=256
 struct VNode:
     used: u64
     is_dir: u64
     size: u64
     data: u64
-    cap: u64
     name: string
 struct FileDesc:
     used: u64
@@ -609,9 +569,8 @@ fn vfs_init():
 fn vfs_create(name: string, is_dir: u64) -> u64:
     if vnode_count>=256: return 0
     let n=&vnodes[vnode_count]
-    n.used=1; n.is_dir=is_dir; n.size=0; n.name=name; n.cap=0
-    if is_dir==0:
-        n.data=mm_alloc_page()
+    n.used=1; n.is_dir=is_dir; n.size=0; n.name=name
+    if is_dir==0: n.data=mm_alloc_page()
     vnode_count=vnode_count+1
     return vnode_count-1
 fn vfs_lookup(name: string) -> i64:
@@ -621,9 +580,7 @@ fn vfs_lookup(name: string) -> i64:
 fn vfs_open(path: ptr<u8>, flags: u64) -> i64:
     let name=path as string
     let idx=vfs_lookup(name)
-    if idx<0:
-        let ni=vfs_create(name,0)
-        idx=ni as i64
+    if idx<0: idx=vfs_create(name,0) as i64
     for f in 0..64:
         if fdescs[f].used==0:
             fdescs[f].used=1; fdescs[f].node=idx as u64; fdescs[f].pos=0; fdescs[f].flags=flags
@@ -658,18 +615,33 @@ fn vfs_close(fd: i64) -> i64:
     fdescs[fd as u64].used=0; return 0
 '''
 LOWL_BLOCK=r'''
-static BLOCK_SIZE: u64=512
-struct BlkReq:
-    lba: u64
-    buf: u64
-    count: u64
-    write: u64
 fn block_read(dev: u64, lba: u64, buf: ptr<u8>, count: u64) -> i64:
     return driver_read(dev,buf,count*512)
 fn block_write(dev: u64, lba: u64, buf: ptr<u8>, count: u64) -> i64:
     return driver_write(dev,buf,count*512)
 '''
-# ---- Phase C: PCI + virtio-blk + drvblob loader ----
+LOWL_PAGING=r'''
+static paging_enabled: u64=0
+static kernel_pml4: u64=0
+fn paging_init():
+    kernel_pml4=mm_alloc_page()
+    if kernel_pml4==0: panic("no page for PML4")
+    memset(kernel_pml4 as ptr<u8>,0,4096)
+    paging_enabled=1
+fn address_space_new() -> u64:
+    let root=mm_alloc_page()
+    if root==0: return 0
+    memset(root as ptr<u8>,0,4096)
+    return root
+fn mmap_sys(addr: u64, len: u64, prot: u64) -> i64:
+    let p=proc_ptrs[current]
+    if cap_check(p.caps,CAP_MEM_MAP)==false: return -13
+    let pages=(len+4095)/4096
+    for i in 0..pages:
+        let a=mm_alloc_for(p)
+        if a==0: return -12
+    return addr as i64
+'''
 LOWL_PCI=r'''
 fn pci_cfg_addr(bus: u64, dev: u64, fn: u64, off: u64) -> u32:
     return (0x80000000|(bus<<16)|(dev<<11)|(fn<<8)|(off&0xFC)) as u32
@@ -690,8 +662,7 @@ fn pci_enumerate():
 '''
 LOWL_VIRTIO=r'''
 static virtio_base: u64=0
-fn virtio_blk_init(mmio: u64):
-    virtio_base=mmio
+fn virtio_blk_init(mmio: u64): virtio_base=mmio
 fn virtio_blk_read(lba: u64, buf: ptr<u8>, n: u64) -> i64:
     if virtio_base==0: return -19
     return -38
@@ -714,15 +685,8 @@ fn drvblob_load(addr: u64, shim_out: u64) -> u64:
     for i in 0..6: out[i]=slots[i]
     return 1
 '''
-# ---- Phase D: net + tls + secure boot + sandbox ----
 LOWL_NET=r'''
 static net_enabled: u64=@@NET_ENABLED@@
-static net_mac: array<u8,6>
-static net_ip: array<u8,4>
-struct EthHdr:
-    dst: u64
-    src: u64
-    ethertype: u16
 fn net_init():
     if net_enabled==0: return
     kprint("[net] up\n")
@@ -734,8 +698,7 @@ fn sock_sys(domain: u64, typ: u64, proto: u64) -> i64:
 fn net_send(buf: ptr<u8>, len: u64) -> i64:
     if net_enabled==0: return -19
     return -38
-fn tls_record_encrypt(buf: ptr<u8>, len: u64) -> i64:
-    return -38
+fn tls_record_encrypt(buf: ptr<u8>, len: u64) -> i64: return -38
 '''
 LOWL_SECBOOT=r'''
 static secboot_enabled: u64=@@SECBOOT@@
@@ -752,10 +715,8 @@ fn sandbox_allow(p: ptr<Process>, num: u64) -> bool:
     if num==41: return cap_check(p.caps,CAP_NET_CLIENT) or cap_check(p.caps,CAP_NET_SERVER)
     return cap_check(p.caps,CAP_SYS_ADMIN)
 '''
-# ---- Phase E: SMP/APIC + KMS + supervisor ----
 LOWL_SMP=r'''
 static smp_cpus: u64=@@SMP@@
-static apic_base: u64=0xFEE00000
 fn apic_init():
     if smp_cpus<=1: return
     kprint("[apic] init\n")
@@ -766,11 +727,9 @@ fn smp_boot_aps():
 LOWL_KMS=r'''
 static kms_w: u64=@@FB_W@@
 static kms_h: u64=@@FB_H@@
-static kms_bpp: u64=@@FB_BPP@@
 fn kms_init():
     kprint("[kms] "); kprint_dec(kms_w); kprint("x"); kprint_dec(kms_h); kprint("\n")
-fn kms_flip(addr: u64):
-    fb.addr=addr
+fn kms_flip(addr: u64): fb.addr=addr
 '''
 LOWL_SUPERVISOR=r'''
 struct SvcState:
@@ -790,17 +749,150 @@ fn supervisor_register(name: string, pid: u64):
 fn supervisor_tick():
     for i in 0..svc_state_count:
         let p=proc_find(svc_states[i].pid)
-        if p==null or p.state==PROC_DEAD:
-            svc_states[i].healthy=0
+        if p==null or p.state==PROC_DEAD: svc_states[i].healthy=0
+'''
+# ---- runtime host: AOT / VM / hybrid dispatch + runtime lanes ----
+LOWL_RUNTIME_HOST=r'''
+static EXEC_AOT: u64=0
+static EXEC_VM: u64=1
+static EXEC_HYBRID: u64=2
+static LANE_NATIVE: u64=0
+static LANE_LLVM: u64=1
+static LANE_MSIL: u64=2
+static LANE_JVM: u64=3
+struct RuntimeBinding:
+    svc: string
+    exec_mode: u64
+    lane: u64
+    entry: u64
+static rt_bindings: array<RuntimeBinding, 32>
+static rt_binding_count: u64=0
+static system_exec_mode: u64=@@SYS_EXEC@@
+fn runtime_bind(svc: string, exec_mode: u64, lane: u64, entry: u64):
+    if rt_binding_count>=32: return
+    rt_bindings[rt_binding_count].svc=svc
+    rt_bindings[rt_binding_count].exec_mode=exec_mode
+    rt_bindings[rt_binding_count].lane=lane
+    rt_bindings[rt_binding_count].entry=entry
+    rt_binding_count=rt_binding_count+1
+fn runtime_host_invoke(idx: u64) -> i64:
+    if idx>=rt_binding_count: return -19
+    let b=&rt_bindings[idx]
+    if b.exec_mode==EXEC_AOT: return 0
+    if cap_check(proc_ptrs[current].caps,CAP_VM_EXEC)==false: return -13
+    if b.lane==LANE_LLVM: return 0
+    if b.lane==LANE_MSIL: return -38
+    if b.lane==LANE_JVM: return -38
+    return -38
+fn exec_dispatch(idx: u64) -> i64:
+    if system_exec_mode==EXEC_AOT: return 0
+    return runtime_host_invoke(idx)
+'''
+LOWL_DISPLAY=r'''
+struct Framebuffer:
+    addr: u64
+    width: u64
+    height: u64
+    pitch: u64
+    bpp: u64
+static fb: Framebuffer
+static event_ring: array<u64, 256>
+static event_head: u64=0
+static event_tail: u64=0
+fn fb_init():
+    fb.addr=@@FB_ADDR@@; fb.width=@@FB_W@@; fb.height=@@FB_H@@
+    fb.pitch=@@FB_W@@*(@@FB_BPP@@/8); fb.bpp=@@FB_BPP@@
+fn fb_get() -> ptr<Framebuffer>: return &fb
+fn input_push(ev: u64):
+    let n=(event_head+1)%256
+    if n!=event_tail: event_ring[event_head]=ev; event_head=n
+fn input_pop() -> u64:
+    if event_tail==event_head: return 0
+    let e=event_ring[event_tail]; event_tail=(event_tail+1)%256; return e
+'''
+LOWL_WATCHDOG=r'''
+static watchdog_limit: u64=@@WATCHDOG_TICKS@@
+static watchdog_counter: u64=0
+fn watchdog_kick(): watchdog_counter=0
+fn watchdog_tick():
+    if watchdog_limit==0: return
+    watchdog_counter=watchdog_counter+1
+    if watchdog_counter>=watchdog_limit:
+        kprint("[wdog] deadline miss -- reset\n")
+        port_write8(0x64,0xFE); panic("watchdog expired")
+'''
+LOWL_ARCH=r'''
+static arch_gdt: array<u64, 8>
+static arch_gdt_desc: array<u8, 16>
+static arch_idt: array<u64, 512>
+static arch_idt_desc: array<u8, 16>
+static arch_tss: array<u8, 104>
+static kernel_stack: array<u8, 16384>
+static kernel_stack_top: u64=0
+static scratch_rsp: u64=0
+static tick_hz_div: u64=@@PIT_DIV@@
+static irq_ticks: u64=0
+static cr2_tmp: u64=0
+fn isr_dispatch(vec: u64, err: u64):
+    if vec==32:
+        irq_ticks=irq_ticks+1
+        tick()
+        need_resched=1
+        asm("mov al, 0x20")
+        asm("out 0x20, al")
+    elif vec==33:
+        let sc=port_read8(0x60)
+        input_push(sc as u64)
+        asm("mov al, 0x20")
+        asm("out 0x20, al")
+    elif vec==14:
+        asm("mov rax, cr2")
+        asm("mov @@cr2_tmp@@, rax")
+        kprint("[pf] at "); kprint_hex(cr2_tmp); kprint("\n")
+        panic("page fault")
+    else:
+        kprint("[exc] vec "); kprint_dec(vec); kprint("\n")
+        panic("cpu exception")
+fn arch_init():
+    kernel_stack_top=(&kernel_stack[0] as u64)+16384
+    asm("call lowl_arch_init")
+    asm("sti")
+'''
+LOWL_POSIX=r'''
+fn posix_syscall(num: u64, a1: u64, a2: u64, a3: u64) -> i64:
+    let p=proc_ptrs[current]
+    switch num:
+        case 0:
+            if cap_check(p.caps,CAP_FS_READ)==false: return -13
+            return vfs_read(a1 as i64,a2 as ptr<u8>,a3)
+        case 1:
+            if a1==1 or a1==2:
+                if cap_check(p.caps,CAP_FS_WRITE)==false: return -13
+                let buf=a2 as ptr<u8>
+                for i in 0..a3: kputc(buf[i])
+                return a3 as i64
+            return vfs_write(a1 as i64,a2 as ptr<u8>,a3)
+        case 2:
+            if cap_check(p.caps,CAP_FS_READ)==false: return -13
+            return vfs_open(a1 as ptr<u8>,a2)
+        case 3: return vfs_close(a1 as i64)
+        case 9: return mmap_sys(a1,a2,a3)
+        case 12: return -12
+        case 24:
+            let mut pid=schedule(); return 0
+        case 39: return p.pid as i64
+        case 60: proc_exit(p.pid); let mut pid2=schedule(); return 0
+        case 41: return sock_sys(a1,a2,a3)
+        default: return -38
 '''
 LOWL_MAIN=r'''
 @@ENTRY_ATTR@@
 fn kernel_main() -> u32:
     serial_init()
-    kprint("@@NAME@@ v@@VERSION@@ (@@PROFILE@@/@@BOOT@@) gen_lowl @@TOOLVER@@\n")
+    kprint("@@NAME@@ v@@VERSION@@ (@@PROFILE@@/@@BOOT@@/@@IMPL@@/@@EXEC@@) gen_lowl @@TOOLVER@@\n")
     mm_init()
     kprint("[mm] pages free: "); kprint_dec(mm_free_pages); kprint("\n")
-    security_init(); services_init(); fb_init()
+    security_init(); services_init(); runtime_init(); fb_init()
 @@INIT_CALLS@@
 @@DRIVERS_INIT@@
 @@MAIN_BODY@@
@@ -812,6 +904,7 @@ MAIN_BARE=r'''    kprint("[drv] probed: "); kprint_dec(drivers_probe_all()); kpr
     while true:
         let mut pid=schedule()
         tick()
+        supervisor_tick()
         for spin in 0..1000: asm("pause")
     return 0
 '''
@@ -1071,39 +1164,6 @@ lowl_linux_shim_init:
     pop rbp
     ret
 '''
-# Phase A context-switch glue: save current ctx, schedule, restore new ctx.
-CTX_GLUE=r'''
-bits 64
-section .text
-extern @@proc_ptrs@@, @@current@@
-global lowl_ctx_switch
-; called from timer ISR path with interrupts off; swaps callee-saved + rsp
-lowl_ctx_switch:
-    push rbp
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-    pushfq
-    mov rax,[@@current@@]
-    mov rbx,[@@proc_ptrs@@]
-    mov rcx,[rbx+rax*8]
-    mov [rcx+@@CTX_SP_OFF@@],rsp
-    call @@schedule@@
-    mov rax,[@@current@@]
-    mov rbx,[@@proc_ptrs@@]
-    mov rcx,[rbx+rax*8]
-    mov rsp,[rcx+@@CTX_SP_OFF@@]
-    popfq
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    pop rbp
-    ret
-'''
 BRIDGE_LINUX_C=r'''
 #include <stdint.h>
 #include <fcntl.h>
@@ -1129,9 +1189,193 @@ static int64_t win_write(uint64_t h,uint64_t b,uint64_t l){DWORD n=0;if(!WriteFi
 static int64_t win_control(uint64_t h,uint64_t c,uint64_t a){DWORD n=0;if(!DeviceIoControl((HANDLE)(uintptr_t)h,(DWORD)c,(void*)a,0,NULL,0,&n,NULL))return -(int64_t)GetLastError();return n;}
 void lowl_windows_fill_shim(uint64_t out[6]){out[0]=(uint64_t)win_probe;out[1]=(uint64_t)win_start;out[2]=(uint64_t)win_stop;out[3]=(uint64_t)win_read;out[4]=(uint64_t)win_write;out[5]=(uint64_t)win_control;}
 '''
-GLUE_SYMBOLS={"adapter":["drv_shim","drv_slot","drv_a1","drv_a2","drv_a3","drv_ret"],
- "arch":["arch_idt","arch_tss","arch_gdt","arch_gdt_desc","arch_idt_desc","kernel_stack_top","scratch_rsp","isr_dispatch","posix_syscall","tick_hz_div","cr2_tmp"],
- "ctx":["proc_ptrs","current","schedule"]}
+# ============================ RUNTIME LANES ============================
+def emit_llvm_ir(cfg):
+    # Real, compilable LLVM IR (opaque pointers, LLVM 15+). Hosted self-test kernel.
+    return '''; gen_lowl LLVM lane -- hosted self-test kernel (NEBULA OS)
+target triple = "x86_64-unknown-linux-gnu"
+@next_page = internal global i64 512
+define internal i64 @mm_alloc() {
+  %p = load i64, ptr @next_page
+  %n = add i64 %p, 1
+  store i64 %n, ptr @next_page
+  %addr = mul i64 %p, 4096
+  ret i64 %addr
+}
+define internal i1 @cap_check(i64 %mask, i64 %cap) {
+  %and = and i64 %mask, %cap
+  %nz = icmp ne i64 %and, 0
+  ret i1 %nz
+}
+define i32 @kernel_main() {
+entry:
+  %fails = alloca i32
+  store i32 0, ptr %fails
+  %t1 = call i1 @cap_check(i64 3, i64 2)
+  br i1 %t1, label %t1ok, label %t1bad
+t1bad:
+  %f0 = load i32, ptr %fails
+  %f1 = add i32 %f0, 1
+  store i32 %f1, ptr %fails
+  br label %t1ok
+t1ok:
+  %a1 = call i64 @mm_alloc()
+  %a2 = call i64 @mm_alloc()
+  %ne = icmp ne i64 %a1, %a2
+  br i1 %ne, label %t2ok, label %t2bad
+t2bad:
+  %g0 = load i32, ptr %fails
+  %g1 = add i32 %g0, 1
+  store i32 %g1, ptr %fails
+  br label %t2ok
+t2ok:
+  %r = load i32, ptr %fails
+  ret i32 %r
+}
+define i32 @main() {
+  %r = call i32 @kernel_main()
+  ret i32 %r
+}
+'''
+def emit_msil(cfg):
+    return '''.assembly extern mscorlib {}
+.assembly NebulaKernel {}
+.module NebulaKernel.dll
+.class public auto ansi NebulaKernel extends [mscorlib]System.Object {
+  .method public static int32 Main() cil managed {
+    .entrypoint
+    .maxstack 1
+    ldc.i4.0
+    ret
+  }
+}
+'''
+def emit_jvm(cfg):
+    return '''.class public NebulaKernel
+.super java/lang/Object
+.method public static main([Ljava/lang/String;)V
+  .limit stack 2
+  .limit locals 1
+  return
+.end method
+'''
+def emit_runtime_lanes(cfg,work):
+    lanes_dir=work/"lanes"; lanes_dir.mkdir(exist_ok=True)
+    records=[]
+    wanted=set()
+    for sv in cfg.services_resolved():
+        if sv.get("exec") in ("vm","hybrid") and sv.get("runtime")!="native":
+            wanted.add(sv["runtime"])
+    for l in cfg.data["runtimes"]["lanes"]:
+        wanted.add(l["kind"])
+    if cfg.data["kernel"]["implementation"] in ("llvm","msil","jvm","hybrid"):
+        wanted.add(cfg.data["kernel"]["implementation"] if cfg.data["kernel"]["implementation"]!="hybrid" else "llvm")
+    for kind in sorted(wanted):
+        d=lanes_dir/kind; d.mkdir(exist_ok=True)
+        if kind=="llvm":
+            (d/"kernel.ll").write_text(emit_llvm_ir(cfg)); entry="kernel.ll"
+        elif kind=="msil":
+            (d/"kernel.il").write_text(emit_msil(cfg)); entry="kernel.il"
+        elif kind=="jvm":
+            (d/"kernel.j").write_text(emit_jvm(cfg)); entry="kernel.j"
+        else:
+            continue
+        records.append({"kind":kind,"entry":str(entry),"path":str(d.relative_to(work)),
+                        "status":"real" if kind=="llvm" else "scaffold-needs-runtime"})
+    (work/"lanes.json").write_text(json.dumps(records,indent=2)+"\n")
+    return records
+# ============================ SOURCES ============================
+def resolve_sources(cfg,work,fetch=False):
+    sdir=work/"sources"; sdir.mkdir(exist_ok=True)
+    records=[]
+    for kind in ("local","repos","proprietary","cloud"):
+        for src in cfg.data["sources"].get(kind,[]):
+            rec={"id":src["id"],"kind":kind,"uri":src.get("uri",src.get("path","")),
+                 "license":src.get("license",""),"status":"pending","path":""}
+            dest=sdir/src["id"]
+            try:
+                if kind=="local":
+                    p=(cfg.base/src.get("path",src.get("uri",""))).resolve()
+                    if p.is_dir(): shutil.copytree(p,dest,dirs_exist_ok=True); rec["status"]="resolved"
+                    elif p.is_file(): dest.mkdir(exist_ok=True); shutil.copy2(p,dest/p.name); rec["status"]="resolved"
+                    else: rec["status"]="missing"
+                    rec["path"]=str(dest.relative_to(work))
+                elif kind=="repos":
+                    if not fetch: rec["status"]="deferred(use --fetch)"; rec["path"]=str(dest.relative_to(work))
+                    else:
+                        cmd=["git","clone","--depth","1"]
+                        if src.get("ref"): cmd+=["--branch",src["ref"]]
+                        cmd+=[src["uri"],str(dest)]
+                        subprocess.run(cmd,capture_output=True,text=True,check=True)
+                        rec["status"]="resolved"; rec["path"]=str(dest.relative_to(work))
+                elif kind=="proprietary":
+                    if not src.get("license_accept"): rec["status"]="skipped(license not accepted)"
+                    elif src.get("path") and (cfg.base/src["path"]).exists():
+                        p=(cfg.base/src["path"]).resolve()
+                        if p.is_dir(): shutil.copytree(p,dest,dirs_exist_ok=True)
+                        else: dest.mkdir(exist_ok=True); shutil.copy2(p,dest/p.name)
+                        rec["status"]="resolved"; rec["path"]=str(dest.relative_to(work))
+                    else: rec["status"]="deferred(requires credentials)"
+                elif kind=="cloud":
+                    if not fetch: rec["status"]="deferred(use --fetch)"; rec["path"]=str(dest.relative_to(work))
+                    else:
+                        prov=src["provider"]; uri=src["uri"]; dest.mkdir(exist_ok=True)
+                        if prov=="s3": cmd=["aws","s3","cp",uri,str(dest), "--recursive"]
+                        elif prov=="gcs": cmd=["gsutil","-m","cp","-r",uri,str(dest)]
+                        else: cmd=["az","storage","blob","download-batch","--source",src.get("container",""),"--destination",str(dest)]
+                        subprocess.run(cmd,capture_output=True,text=True,check=True)
+                        rec["status"]="resolved"; rec["path"]=str(dest.relative_to(work))
+                if src.get("sha384") and rec["status"]=="resolved":
+                    f=dest if dest.is_file() else next(dest.rglob("*"),None)
+                    if f and f.is_file() and sha384(f)!=src["sha384"]:
+                        rec["status"]="CHECKSUM MISMATCH"
+            except subprocess.CalledProcessError as e:
+                rec["status"]=f"fetch failed: {e.stderr[-120:] if e.stderr else e}"
+            except Exception as e:
+                rec["status"]=f"error: {e}"
+            records.append(rec)
+    (work/"bundle"/"sources.json").write_text(json.dumps(records,indent=2)+"\n")
+    return records
+# ============================ FACTORIES ============================
+def run_factories(cfg,work,dry,stage_filter=None):
+    ran=[]
+    for f in cfg.factories_resolved():
+        if not f.get("enabled",True): continue
+        if stage_filter and f.get("stage","post")!=stage_filter: continue
+        cmd=f.get("command","")
+        if not cmd: continue
+        cmd=cmd.format(workdir=work,base=cfg.base,bundle=work/"bundle",manifest=work/"manifest.json")
+        run_stage("factory:"+f["name"],cmd.split(),work,dry)
+        ran.append(f["name"])
+    return ran
+# ============================ EMITTER ============================
+DECL_RE=re.compile(r"^(?:fn|struct|class|abstract\s+class|static|const)\s+([A-Za-z_]\w*)",re.M)
+def check_collisions(named):
+    seen={}; dup=[]
+    for name,txt in named:
+        for m in DECL_RE.finditer(txt):
+            s=m.group(1)
+            if s in seen and seen[s]!=name: dup.append(f"{s}: {seen[s]} vs {name}")
+            seen.setdefault(s,name)
+    if dup: raise GenLowlError("symbol collisions:\n  - "+"\n  - ".join(dup))
+def load_libraries(cfg):
+    libs=[]
+    for path in cfg.libraries_resolved():
+        meta={}
+        mf=path/"library.yaml"
+        if mf.is_file(): meta=yaml.safe_load(mf.read_text()) or {}
+        name=meta.get("name",path.name[:-len(".library")]); sources=[]
+        for pat in meta.get("sources",["*.lowl"]): sources+=sorted(path.glob(pat))
+        exports=meta.get("exports",[])
+        if not exports:
+            for src in sources:
+                for m in re.finditer(r"^fn\s+(\w+)\s*\(([^)]*)\)(?:\s*->\s*([\w<>]+))?",src.read_text(),re.M):
+                    exports.append({"symbol":m.group(1),"signature":f"({m.group(2)}) -> {m.group(3) or 'void'}","kind":"fn"})
+        libs.append({"name":name,"version":meta.get("version","0.0.0"),"path":path,"sources":sources,"exports":exports,"data":meta.get("data",[])})
+    return libs
+def glob_index(libs):
+    return {"schema":"lowl.glob/v1","libraries":[{"name":l["name"],"version":l["version"],"path":str(l["path"]),"symbols":l["exports"],"bindings":{"lowl":"concat","posix":"extern","jvm":"pending","msil":"pending","llvm":"pending"}} for l in libs],
+            "symbols":{e["symbol"]:{"library":l["name"],**e} for l in libs for e in l["exports"]}}
 FUNC_SYMS={"isr_dispatch","posix_syscall","schedule"}
 def resolve_glue_symbols(txt,kasm,extra=()):
     labels=set(re.findall(r"^([A-Za-z_][\w]*):",kasm,re.M))
@@ -1147,12 +1391,12 @@ def resolve_glue_symbols(txt,kasm,extra=()):
     hdr=["extern "+", ".join(sorted(set(externs)))]
     if extra: hdr.append("extern "+", ".join(extra))
     return "\n".join(hdr+lines)+"\n"
-
 class Emitter:
     def __init__(self,cfg):
         self.cfg=cfg; self.d=cfg.data; self.modules=[]; self.tables={}
         self.notes=["Bare-metal subsystems need QEMU bring-up; hosted lane validates logic.",
-                    "TCP/TLS/NVMe/SMP/KMS are functional-minimal or scaffold; see manual."]
+                    "MSIL/JVM lanes are scaffolds needing the runtime host; LLVM lane is real IR.",
+                    "TCP/TLS/NVMe/SMP/KMS are functional-minimal or scaffold."]
     def tok(self):
         d=self.d; t,k,s=d["target"],d["kernel"],d["security"]
         mem,hz=to_int(t["memory_mb"]),to_int(k["tick_hz"])
@@ -1172,11 +1416,13 @@ class Emitter:
          "SCHED_BODY":(SCHED_RR if k["scheduler"]=="priority_rr" else SCHED_EDF).strip(),
          "WATCHDOG_TICK_CALL":"    watchdog_tick()" if wms else "","ENTRY_ATTR":entry,"BOOT":boot,
          "NAME":self.cfg.name,"VERSION":d["version"],"PROFILE":self.cfg.profile,"TOOLVER":TOOL_VERSION,
+         "IMPL":k["implementation"],"EXEC":d["execution"]["mode"],
          "DORMANCY_TEST_TICKS":(idle*hz+2) if idle else 2,"PIT_DIV":max(1,1193182//hz),
          "KSTACK_SIZE":8192,"KSTACK_BYTES":to_int(k["max_procs"])*8192,
          "FB_ADDR":"0xB8000" if boot!="hosted" else "0","FB_W":to_int(fb["width"]),"FB_H":to_int(fb["height"]),"FB_BPP":to_int(fb["bpp"]),
          "NET_ENABLED":1 if d["net"]["enabled"] else 0,"SECBOOT":1 if s["secure_boot"] else 0,
-         "SANDBOX_CONF":1 if s["sandbox"]["default"]=="confined" else 0,"SMP":to_int(t.get("smp",1))}
+         "SANDBOX_CONF":1 if s["sandbox"]["default"]=="confined" else 0,"SMP":to_int(t.get("smp",1)),
+         "SYS_EXEC":{"aot":0,"vm":1,"hybrid":2}[d["execution"]["mode"]]}
     def emit_all(self):
         cfg,d=self.cfg,self.d; tok=self.tok(); hz=to_int(d["kernel"]["tick_hz"])
         svcs=cfg.services_resolved(); devs=cfg.devices_resolved(); dirs=d["security"]["directories"]
@@ -1185,11 +1431,11 @@ class Emitter:
         for c in CAPS: sw+=[f"        case {CAP_BIT[c]}:",f"            return {lowl_str(c)}"]
         tok["CAP_NAME_SWITCH"]="\n".join(sw)
         max_svc=max(8,len(svcs)+4)
-        tb=["struct Service:","    name: string","    tier: u64","    caps: u64","    cpu_quota: u64","    mem_pages: u64","    deadline_ticks: u64","    pid: u64","",
+        tb=["struct Service:","    name: string","    tier: u64","    caps: u64","    cpu_quota: u64","    mem_pages: u64","    deadline_ticks: u64","    pid: u64","    exec_mode: u64","    lane: u64","",
             f"static svc_pool: array<Service, {max_svc}>","static svc_count: u64 = 0","",
             "fn service_add(name: string, tier: u64, caps: u64, cpu_quota: u64, mem_pages: u64, deadline_ticks: u64) -> u64:",
             f"    if svc_count>={max_svc}: return 0","    let s=&svc_pool[svc_count]","    s.name=name; s.tier=tier; s.caps=caps",
-            "    s.cpu_quota=cpu_quota; s.mem_pages=mem_pages; s.deadline_ticks=deadline_ticks; s.pid=0",
+            "    s.cpu_quota=cpu_quota; s.mem_pages=mem_pages; s.deadline_ticks=deadline_ticks; s.pid=0; s.exec_mode=0; s.lane=0",
             "    svc_count=svc_count+1; return 1","","fn security_init():"]
         for r in dirs:
             tb.append(f"    dir_add({lowl_str(r['path'])},{dir_mask(r.get('mask','rx'))},{1 if r.get('immutable') else 0},{to_int(r.get('quota_mb',0))})")
@@ -1204,6 +1450,12 @@ class Emitter:
              "        s.pid=spawn(s.name,100+i,prio,s.caps)","        supervisor_register(s.name,s.pid)",
              "        let p=proc_find(s.pid)","        if p!=null:","            p.cpu_quota=s.cpu_quota; p.mem_quota_pages=s.mem_pages",
              "            if s.deadline_ticks>0: p.deadline=tick_count+s.deadline_ticks","            else: p.deadline=0xFFFFFFFFFFFFFFFF"]
+        # runtime bindings
+        rt=["","fn runtime_init():"]
+        lane_id={"native":0,"llvm":1,"msil":2,"jvm":3}; exec_id={"aot":0,"vm":1,"hybrid":2}
+        for i,sv in enumerate(svcs):
+            rt.append(f"    runtime_bind({lowl_str(sv['name'])},{exec_id[sv['exec']]},{lane_id[sv['runtime']]},0)")
+        tok["RUNTIME_INIT"]="\n".join(rt)
         di=[]
         for n,dv in enumerate(devs):
             be,cls=dv["backend"],dv["class"]
@@ -1240,88 +1492,20 @@ class Emitter:
         self.modules=[("runtime",render(LOWL_RUNTIME,tok)),("console",render(LOWL_CONSOLE,tok)),
          ("procdefs",render(LOWL_SCHED_DEFS,tok)),("security",render(LOWL_SECURITY,tok)),
          ("mm",render(LOWL_MM,tok)),("sched",render(LOWL_SCHED_CODE,tok)),("drivers",render(LOWL_DRIVERS,tok)),
-         ("vfs",render(LOWL_VFS,tok)),("block",render(LOWL_BLOCK,tok))]
+         ("vfs",render(LOWL_VFS,tok)),("block",render(LOWL_BLOCK,tok)),("runtime_host",render(LOWL_RUNTIME_HOST,tok))]
         if d["kernel"]["paging"]: self.modules.append(("paging",render(LOWL_PAGING,tok)))
-        if full:
-            self.modules+=[("pci",render(LOWL_PCI,tok)),("virtio",render(LOWL_VIRTIO,tok)),("drvload",render(LOWL_DRVLOAD,tok)),
-                           ("smp",render(LOWL_SMP,tok)),("kms",render(LOWL_KMS,tok))]
+        if full: self.modules+=[("pci",render(LOWL_PCI,tok)),("virtio",render(LOWL_VIRTIO,tok)),("drvload",render(LOWL_DRVLOAD,tok)),("smp",render(LOWL_SMP,tok)),("kms",render(LOWL_KMS,tok))]
         if d["kernel"]["posix"]: self.modules.append(("posix",render(LOWL_POSIX,tok)))
-        self.modules+=[("display",render(LOWL_DISPLAY,tok)),("net",render(LOWL_NET,tok)),
-                       ("secboot",render(LOWL_SECBOOT,tok)),("sandbox",render(LOWL_SANDBOX,tok)),
-                       ("supervisor",render(LOWL_SUPERVISOR,tok))]
+        self.modules+=[("display",render(LOWL_DISPLAY,tok)),("net",render(LOWL_NET,tok)),("secboot",render(LOWL_SECBOOT,tok)),("sandbox",render(LOWL_SANDBOX,tok)),("supervisor",render(LOWL_SUPERVISOR,tok))]
         if to_int(d["kernel"].get("watchdog_ms",0)): self.modules.append(("watchdog",render(LOWL_WATCHDOG,tok)))
         if full: self.modules.append(("arch",render(LOWL_ARCH,tok)))
-        self.modules.append(("tables","\n".join(tb)+"\n"))
+        self.modules.append(("tables","\n".join(tb)+"\n"+tok["RUNTIME_INIT"]+"\n"))
         self.modules.append(("main",render(LOWL_MAIN,tok)))
         self.tables["devices"]=[{"id":n+1,"name":dv["id"],"class":dv["class"],"backend":dv["backend"]} for n,dv in enumerate(devs)]
-        self.tables["services"]=[{"name":sv["name"],"tier":to_int(sv.get("tier",3)),"caps":",".join(sv.get("caps",[]))} for sv in svcs]
+        self.tables["services"]=[{"name":sv["name"],"tier":to_int(sv.get("tier",3)),"caps":",".join(sv.get("caps",[])),"exec":sv["exec"],"runtime":sv["runtime"]} for sv in svcs]
         self.tables["directories"]=[{"path":r["path"],"mask":r.get("mask","rx"),"immutable":bool(r.get("immutable"))} for r in dirs]
         self.tables["capabilities"]=[{"name":c,"bit":i,"mask":hex(1<<i)} for i,c in enumerate(CAPS)]
         return self.modules
-LOWL_ARCH=r'''
-static arch_gdt: array<u64, 8>
-static arch_gdt_desc: array<u8, 16>
-static arch_idt: array<u64, 512>
-static arch_idt_desc: array<u8, 16>
-static arch_tss: array<u8, 104>
-static kernel_stack: array<u8, 16384>
-static kernel_stack_top: u64=0
-static scratch_rsp: u64=0
-static tick_hz_div: u64=@@PIT_DIV@@
-static irq_ticks: u64=0
-static cr2_tmp: u64=0
-fn isr_dispatch(vec: u64, err: u64):
-    if vec==32:
-        irq_ticks=irq_ticks+1
-        tick()
-        need_resched=1
-        asm("mov al, 0x20")
-        asm("out 0x20, al")
-    elif vec==33:
-        let sc=port_read8(0x60)
-        input_push(sc as u64)
-        asm("mov al, 0x20")
-        asm("out 0x20, al")
-    elif vec==14:
-        asm("mov rax, cr2")
-        asm("mov @@cr2_tmp@@, rax")
-        kprint("[pf] at "); kprint_hex(cr2_tmp); kprint("\n")
-        panic("page fault")
-    else:
-        kprint("[exc] vec "); kprint_dec(vec); kprint("\n")
-        panic("cpu exception")
-fn arch_init():
-    kernel_stack_top=(&kernel_stack[0] as u64)+16384
-    asm("call lowl_arch_init")
-    asm("sti")
-'''
-DECL_RE=re.compile(r"^(?:fn|struct|class|abstract\s+class|static|const)\s+([A-Za-z_]\w*)",re.M)
-def check_collisions(named):
-    seen={}; dup=[]
-    for name,txt in named:
-        for m in DECL_RE.finditer(txt):
-            s=m.group(1)
-            if s in seen and seen[s]!=name: dup.append(f"{s}: {seen[s]} vs {name}")
-            seen.setdefault(s,name)
-    if dup: raise GenLowlError("symbol collisions:\n  - "+"\n  - ".join(dup))
-def load_libraries(cfg):
-    libs=[]
-    for path in cfg.libraries_resolved():
-        meta={}
-        mf=path/"library.yaml"
-        if mf.is_file(): meta=yaml.safe_load(mf.read_text()) or {}
-        name=meta.get("name",path.name[:-len(".library")]); sources=[]
-        for pat in meta.get("sources",["*.lowl"]): sources+=sorted(path.glob(pat))
-        exports=meta.get("exports",[])
-        if not exports:
-            for src in sources:
-                for m in re.finditer(r"^fn\s+(\w+)\s*\(([^)]*)\)(?:\s*->\s*([\w<>]+))?",src.read_text(),re.M):
-                    exports.append({"symbol":m.group(1),"signature":f"({m.group(2)}) -> {m.group(3) or 'void'}","kind":"fn"})
-        libs.append({"name":name,"version":meta.get("version","0.0.0"),"path":path,"sources":sources,"exports":exports,"data":meta.get("data",[])})
-    return libs
-def glob_index(libs):
-    return {"schema":"lowl.glob/v1","libraries":[{"name":l["name"],"version":l["version"],"path":str(l["path"]),"symbols":l["exports"],"bindings":{"lowl":"concat","posix":"extern","jvm":"pending","msil":"pending","llvm":"pending"}} for l in libs],
-            "symbols":{e["symbol"]:{"library":l["name"],**e} for l in libs for e in l["exports"]}}
 LINK_LD="ENTRY(kernel_main)\nSECTIONS\n{\n . = 1M;\n .text : { KEEP(*(.multiboot*)) *(.text*) }\n .rodata : { *(.rodata*) }\n .data : { *(.data*) }\n .bss : { *(.bss*) *(COMMON) }\n}\n"
 GRUB_CFG='set timeout=0\nset default=0\nmenuentry "lowl kernel" {\n multiboot2 /boot/kernel.elf\n boot\n}\n'
 def write_tables(work,tables):
@@ -1342,9 +1526,9 @@ def makefile_text(cfg,boot):
     else: L+=["image: kernel.asm","\t$(NASM) -f elf64 kernel.asm -o kernel.o","\t$(LD) -m elf_x86_64 -nostdlib -T link.ld -o bundle/kernel.elf kernel.o",""]
     L+=["clean:","\trm -f kernel.asm kernel.o *.o","\trm -rf bundle/kernel.img bundle/kernel.hosted bundle/kernel.elf",""]
     return "\n".join(L)+"\n"
-def emit(cfg,work):
+def emit(cfg,work,fetch=False):
     work.mkdir(parents=True,exist_ok=True)
-    for sub in ("src","lib","bundle","logs"): (work/sub).mkdir(exist_ok=True)
+    for sub in ("src","lib","bundle","logs","lanes"): (work/sub).mkdir(exist_ok=True)
     (work/"bundle"/"tables").mkdir(parents=True,exist_ok=True)
     em=Emitter(cfg); modules=em.emit_all(); libs=load_libraries(cfg); lib_texts=[]
     for l in libs:
@@ -1357,7 +1541,7 @@ def emit(cfg,work):
         ordered.append((name,txt))
     check_collisions(ordered)
     for name,txt in modules: (work/"src"/f"{name}.lowl").write_text(txt)
-    unit=["// kernel.lowl -- single unit by gen_lowl",f"// {cfg.src.name} profile={cfg.profile}",""]
+    unit=["// kernel.lowl -- single unit by gen_lowl",f"// {cfg.src.name} profile={cfg.profile} impl={cfg.data['kernel']['implementation']} exec={cfg.data['execution']['mode']}",""]
     for name,txt in ordered: unit.append(f"\n// ---- module: {name} ----\n"); unit.append(txt)
     (work/"kernel.lowl").write_text("\n".join(unit))
     write_tables(work,em.tables)
@@ -1370,10 +1554,14 @@ def emit(cfg,work):
     (work/"Makefile").write_text(makefile_text(cfg,cfg.data["target"]["boot"]))
     (work/"bridge_linux.c").write_text(BRIDGE_LINUX_C); (work/"bridge_windows.c").write_text(BRIDGE_WINDOWS_C)
     (work/"bundle"/"definition.yaml").write_text(yaml.safe_dump(cfg.data,sort_keys=False))
+    lanes=emit_runtime_lanes(cfg,work)
+    sources=resolve_sources(cfg,work,fetch=fetch)
     manifest={"schema":"genlowl.bundle/v1","tool":f"gen_lowl {TOOL_VERSION}","generated":datetime.now(timezone.utc).isoformat(timespec="seconds"),
-     "name":cfg.name,"version":cfg.data["version"],"profile":cfg.profile,"boot":cfg.data["target"]["boot"],"definition":cfg.data,
+     "name":cfg.name,"version":cfg.data["version"],"profile":cfg.profile,"boot":cfg.data["target"]["boot"],
+     "implementation":cfg.data["kernel"]["implementation"],"execution":cfg.data["execution"]["mode"],"definition":cfg.data,
      "modules":[{"name":n,"path":f"src/{n}.lowl","sha384":sha384(work/"src"/f"{n}.lowl")} for n,_ in modules],
      "unit":{"path":"kernel.lowl","sha384":sha384(work/"kernel.lowl")},"libraries":glob_index(libs),
+     "runtime_lanes":lanes,"sources":sources,
      "tiers":{f"t{t}":[s["name"] for s in cfg.services_resolved() if to_int(s.get("tier",3))==t] for t in (1,2,3)},
      "artifacts":[],"notes":em.notes,"warnings":cfg.warnings}
     (work/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
@@ -1398,41 +1586,53 @@ def run_stage(name,cmd,work,dry,allow_rc=False):
         tail="\n".join((proc.stdout+proc.stderr).splitlines()[-12:])
         raise GenLowlError(f"stage '{name}' failed rc={proc.returncode}:\n{tail}")
     return proc.returncode
-def build(cfg,work,dry=False,no_smoke=False,overrides=None):
-    manifest=emit(cfg,work); d=cfg.data; boot=d["target"]["boot"]; ov=overrides or {}; b=d["build"]
-    lowlc=resolve_tool(ov.get("lowlc",b["lowlc"]),cfg.base,not dry)
-    nasm=resolve_tool(ov.get("nasm",b["nasm"]),cfg.base,not dry)
-    ld=resolve_tool(ov.get("ld",b["ld"]),cfg.base,not dry)
-    cc=resolve_tool(ov.get("cc",b["cc"]),cfg.base,not dry)
-    fmt={"long64":"flat","hosted":"elf","multiboot2":"kernel"}[boot]
-    print(f"gen_lowl: building '{cfg.name}' [{cfg.profile}/{boot}] -> {work}")
-    run_stage("compile",[sys.executable,lowlc,"kernel.lowl","-o","kernel.asm","-O",to_int(b["optimize"]),"--backend",b["backend"],"-f",fmt],work,dry)
-    glue_objs=[]
-    if not dry:
-        kasm=(work/"kernel.asm").read_text()
-        if boot=="hosted" and any(dv["backend"]=="linux_adapter" for dv in cfg.devices_resolved()):
-            run_stage("cc-bridge",[cc,"-c","-fno-pie","-no-pie","-O1","bridge_linux.c","-o","bridge_linux.o"],work,dry)
-            g=resolve_glue_symbols(ADAPTER_GLUE,kasm,extra=["lowl_linux_fill_shim"])
-            (work/"adapter_glue.asm").write_text(g)
-            run_stage("asm-glue",[nasm,"-f","elf64","adapter_glue.asm","-o","adapter_glue.o"],work,dry)
-            glue_objs=["adapter_glue.o","bridge_linux.o"]
-        if boot in ("long64","multiboot2") and d["kernel"]["bringup"]=="full":
-            g=resolve_glue_symbols(ARCH_GLUE,kasm)
-            (work/"arch_glue.asm").write_text(g)
-            run_stage("asm-arch",[nasm,"-f","elf64","arch_glue.asm","-o","arch_glue.o"],work,dry)
-            glue_objs.append("arch_glue.o")
+def build(cfg,work,dry=False,no_smoke=False,overrides=None,fetch=False,skip_factories=False):
+    manifest=emit(cfg,work,fetch=fetch); d=cfg.data; boot=d["target"]["boot"]; ov=overrides or {}; b=d["build"]
+    impl=d["kernel"]["implementation"]
+    print(f"gen_lowl: building '{cfg.name}' [{cfg.profile}/{boot}/{impl}/{d['execution']['mode']}] -> {work}")
+    if not skip_factories: run_factories(cfg,work,dry,stage_filter="pre")
     artifacts=[]
-    if boot=="long64":
-        run_stage("assemble",[nasm,"-f","bin","kernel.asm","-o","bundle/kernel.img"],work,dry); artifacts=["bundle/kernel.img"]
-    elif boot=="hosted":
-        run_stage("assemble",[nasm,"-f","elf64","kernel.asm","-o","kernel.o"],work,dry)
-        run_stage("link",[ld,"-o","bundle/kernel.hosted","kernel.o"]+glue_objs,work,dry); artifacts=["bundle/kernel.hosted"]
+    if impl=="llvm" and boot=="hosted":
+        llc=resolve_tool(ov.get("llc",b["llc"]),cfg.base,not dry); clang=resolve_tool(ov.get("clang",b["clang"]),cfg.base,not dry)
+        (work/"kernel.ll").write_text(emit_llvm_ir(cfg))
+        run_stage("llc",[llc,"-filetype=obj","-relocation-model=pic","kernel.ll","-o","kernel_ll.o"],work,dry)
+        run_stage("clang-link",[clang,"-no-pie","-o","bundle/kernel.hosted","kernel_ll.o"],work,dry)
+        artifacts=["bundle/kernel.hosted"]
         if not dry and not no_smoke:
             rc=run_stage("smoke",["./bundle/kernel.hosted"],work,dry,allow_rc=True)
-            print(f"  [smoke] self-tests: {rc} failure(s)"+("  OK" if rc==0 else "  INVESTIGATE"))
+            print(f"  [smoke] LLVM lane self-tests: {rc} failure(s)"+("  OK" if rc==0 else "  INVESTIGATE"))
     else:
-        run_stage("assemble",[nasm,"-f","elf64","kernel.asm","-o","kernel.o"],work,dry)
-        run_stage("link",[ld,"-m","elf_x86_64","-nostdlib","-T","link.ld","-o","bundle/kernel.elf","kernel.o"]+glue_objs,work,dry); artifacts=["bundle/kernel.elf"]
+        lowlc=resolve_tool(ov.get("lowlc",b["lowlc"]),cfg.base,not dry)
+        nasm=resolve_tool(ov.get("nasm",b["nasm"]),cfg.base,not dry)
+        ld=resolve_tool(ov.get("ld",b["ld"]),cfg.base,not dry)
+        cc=resolve_tool(ov.get("cc",b["cc"]),cfg.base,not dry)
+        fmt={"long64":"flat","hosted":"elf","multiboot2":"kernel"}[boot]
+        run_stage("compile",[sys.executable,lowlc,"kernel.lowl","-o","kernel.asm","-O",to_int(b["optimize"]),"--backend",b["backend"],"-f",fmt],work,dry)
+        glue_objs=[]
+        if not dry:
+            kasm=(work/"kernel.asm").read_text()
+            if boot=="hosted" and any(dv["backend"]=="linux_adapter" for dv in cfg.devices_resolved()):
+                run_stage("cc-bridge",[cc,"-c","-fno-pie","-no-pie","-O1","bridge_linux.c","-o","bridge_linux.o"],work,dry)
+                g=resolve_glue_symbols(ADAPTER_GLUE,kasm,extra=["lowl_linux_fill_shim"])
+                (work/"adapter_glue.asm").write_text(g)
+                run_stage("asm-glue",[nasm,"-f","elf64","adapter_glue.asm","-o","adapter_glue.o"],work,dry)
+                glue_objs=["adapter_glue.o","bridge_linux.o"]
+            if boot in ("long64","multiboot2") and d["kernel"]["bringup"]=="full":
+                g=resolve_glue_symbols(ARCH_GLUE,kasm)
+                (work/"arch_glue.asm").write_text(g)
+                run_stage("asm-arch",[nasm,"-f","elf64","arch_glue.asm","-o","arch_glue.o"],work,dry)
+                glue_objs.append("arch_glue.o")
+        if boot=="long64":
+            run_stage("assemble",[nasm,"-f","bin","kernel.asm","-o","bundle/kernel.img"],work,dry); artifacts=["bundle/kernel.img"]
+        elif boot=="hosted":
+            run_stage("assemble",[nasm,"-f","elf64","kernel.asm","-o","kernel.o"],work,dry)
+            run_stage("link",[ld,"-o","bundle/kernel.hosted","kernel.o"]+glue_objs,work,dry); artifacts=["bundle/kernel.hosted"]
+            if not dry and not no_smoke:
+                rc=run_stage("smoke",["./bundle/kernel.hosted"],work,dry,allow_rc=True)
+                print(f"  [smoke] self-tests: {rc} failure(s)"+("  OK" if rc==0 else "  INVESTIGATE"))
+        else:
+            run_stage("assemble",[nasm,"-f","elf64","kernel.asm","-o","kernel.o"],work,dry)
+            run_stage("link",[ld,"-m","elf_x86_64","-nostdlib","-T","link.ld","-o","bundle/kernel.elf","kernel.o"]+glue_objs,work,dry); artifacts=["bundle/kernel.elf"]
     sign=b.get("sign",{})
     if sign.get("tool","none")!="none" and sign.get("command"):
         sigs=[]
@@ -1440,8 +1640,9 @@ def build(cfg,work,dry=False,no_smoke=False,overrides=None):
             cmd=sign["command"].format(workdir=work,base=cfg.base,artifact=art,manifest="manifest.json",output=art+".sig")
             run_stage("sign",cmd.split(),work,dry); sigs.append(art+".sig")
         artifacts+=sigs
+    if not skip_factories: run_factories(cfg,work,dry,stage_filter="post")
     if not dry:
-        manifest["artifacts"]=[{"path":a,"sha384":sha384(work/a)} for a in artifacts]
+        manifest["artifacts"]=[{"path":a,"sha384":sha384(work/a)} for a in artifacts if (work/a).exists()]
         (work/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
         print(f"gen_lowl: bundle ready -> {work/'bundle'}")
     return manifest
@@ -1476,130 +1677,137 @@ def cmd_new(args):
 def cmd_validate(args):
     cfg=load_cfg(args.definition,args.set)
     for w in cfg.warnings: print(f"  warning: {w}")
-    print(f"gen_lowl: '{cfg.name}' OK [{cfg.profile}/{cfg.data['target']['boot']}]")
+    print(f"gen_lowl: '{cfg.name}' OK [{cfg.profile}/{cfg.data['target']['boot']}/{cfg.data['kernel']['implementation']}/{cfg.data['execution']['mode']}]")
 def cmd_plan(args):
     cfg=load_cfg(args.definition,args.set,args.boot); d=cfg.data; t,k,s=d["target"],d["kernel"],d["security"]
     suite=SUITES[s["encryption"]["suite"]]
     print(f"kernel   : {cfg.name} v{d['version']} profile={cfg.profile}")
     print(f"target   : {t['arch']} boot={t['boot']} simd={t['simd']} mem={t['memory_mb']}MiB smp={t.get('smp',1)}")
-    print(f"kernel   : sched={k['scheduler']} tick={k['tick_hz']}Hz posix={k['posix']} bringup={k['bringup']} preempt={k['preempt']} paging={k['paging']}")
+    print(f"kernel   : impl={k['implementation']} sched={k['scheduler']} tick={k['tick_hz']}Hz posix={k['posix']} bringup={k['bringup']} paging={k['paging']}")
+    print(f"execution: mode={d['execution']['mode']} default_runtime={d['execution']['default_runtime']}")
     print(f"display  : {d['display']['server']}  fs={d['fs']['type']}  net={d['net']['enabled']}")
     print(f"security : suite={s['encryption']['suite']} ({suite['sym']},{suite['hash']},{suite['kem']},{suite['sig']}) secure_boot={s['secure_boot']}")
     print("services :")
-    for sv in cfg.services_resolved(): print(f"  t{sv.get('tier',3)} {sv['name']:<14} caps=[{', '.join(sv.get('caps',[]))}]")
+    for sv in cfg.services_resolved(): print(f"  t{sv.get('tier',3)} {sv['name']:<14} exec={sv['exec']:<6} rt={sv['runtime']:<6} caps=[{', '.join(sv.get('caps',[]))}]")
     print("drivers  :")
     for dv in cfg.devices_resolved(): print(f"  {dv['id']:<12} {dv['class']:<7} {dv['backend']}")
-    print(f"phases   : A(ctx/paging) B(vfs/{d['fs']['type']}) C(pci/virtio/drvblob) D(net/tls/secboot/sandbox) E(smp/kms/supervisor)")
+    print("runtimes : "+(", ".join(l['kind'] for l in d['runtimes']['lanes']) or "(none declared)"))
+    print("sources  : "+", ".join(f"{kind}={len(d['sources'].get(kind,[]))}" for kind in ('local','repos','proprietary','cloud')))
+    print("factories: "+(", ".join(f['name'] for f in cfg.factories_resolved()) or "(none)"))
     for w in cfg.warnings: print(f"  warning: {w}")
 def cmd_emit(args):
     cfg=load_cfg(args.definition,args.set,args.boot); work=Path(args.workdir or f"{cfg.name}.build")
-    m=emit(cfg,work)
-    print(f"gen_lowl: emitted {len(m['modules'])} modules -> {work}  ({(work/'kernel.lowl').stat().st_size} bytes)")
+    m=emit(cfg,work,fetch=args.fetch)
+    print(f"gen_lowl: emitted {len(m['modules'])} modules, {len(m['runtime_lanes'])} lanes, {len(m['sources'])} sources -> {work}")
     for w in cfg.warnings: print(f"  warning: {w}")
 def cmd_build(args):
     cfg=load_cfg(args.definition,args.set,args.boot); work=Path(args.workdir or f"{cfg.name}.build")
-    ov={k:getattr(args,k) for k in ("lowlc","nasm","ld","cc") if getattr(args,k)}
-    build(cfg,work,dry=args.dry_run,no_smoke=args.no_smoke,overrides=ov)
+    ov={k:getattr(args,k) for k in ("lowlc","nasm","ld","cc","llc","clang") if getattr(args,k)}
+    build(cfg,work,dry=args.dry_run,no_smoke=args.no_smoke,overrides=ov,fetch=args.fetch,skip_factories=args.skip_factories)
+def cmd_sources(args):
+    cfg=load_cfg(args.definition,args.set); work=Path(args.workdir or f"{cfg.name}.build"); work.mkdir(parents=True,exist_ok=True); (work/"bundle").mkdir(exist_ok=True)
+    recs=resolve_sources(cfg,work,fetch=args.fetch)
+    for r in recs: print(f"  {r['kind']:<12} {r['id']:<16} {r['status']}")
+def cmd_factories(args):
+    cfg=load_cfg(args.definition,args.set); work=Path(args.workdir or f"{cfg.name}.build"); work.mkdir(parents=True,exist_ok=True)
+    ran=run_factories(cfg,work,dry=not args.run)
+    print("gen_lowl: factories "+(", ".join(ran) if ran else "(none configured)"))
 def cmd_profiles(args):
     for n,p in PROFILES.items(): print(f"  {n:<12} {p['desc']}")
 def cmd_caps(args):
     for i,c in enumerate(CAPS): print(f"  bit {i:>2} {hex(1<<i):<6} {c}")
 def cmd_manual(args): print(MANUAL)
 def cmd_schema(args): print(YAML_SCHEMA)
-MANUAL="""gen_lowl v0.3.0 -- NEBULA OS kernel factory (LOWL / Intel x86-64)
+MANUAL="""gen_lowl v0.4.0 -- NEBULA OS kernel factory (LOWL / Intel x86-64)
 ====================================================================
-PIPELINE  YAML(genlowl/v1) -> profile merge -> validate -> emit LOWL+glue
-          -> lowlc -> nasm -> (ld/cc) -> smoke -> gcgen sign -> bundle/
-BOOT LANES
-  long64     BIOS stage1 -> protected -> long mode -> kernel_main (nasm -f bin)
-  hosted     kernel logic as a Linux process; exit code = self-test failures
-  multiboot2 GRUB ELF (experimental; needs 32->64 trampoline in lowlc)
-PHASES EMITTED
-  A  context switch + preemption; paging + address spaces + mmap
-  B  VFS + block layer + ramfs; POSIX read/write/open/close wired to VFS
-  C  PCI enumeration + virtio-blk + drvblob adapter loader
-  D  net (eth/ARP/IPv4/UDP/TCP-lite) + TLS(genetic_cipher) + secure boot + sandbox
-  E  SMP/APIC + KMS framebuffer + service supervisor
-VERIFICATION TIERS
-  green  base kernel, IDT/SYSCALL glue, adapter dispatch (validated earlier)
-  yellow ctx-switch, paging, ramfs, PCI, virtio (real code; QEMU bring-up needed)
-  orange full TCP/TLS, NVMe, SMP, KMS (functional-minimal / scaffold)
-SUBSYSTEMS & CAPS
-  capabilities(u64 mask), directory ACLs(longest-prefix, immutable), quotas,
-  dormancy(freeze/throttle/revoke), sandbox(seccomp-like), secure boot(gcgen).
-ADAPTERS
-  One DeviceDriver vtable; native / linux_adapter / windows_adapter backends.
-  Dispatch via 6-slot shim + NASM glue (lowl_drv_call). Hosted uses C bridges
-  (bridge_linux.c / bridge_windows.c). Bare-metal uses lowl.drvblob/v1 blobs.
-COMMANDS
-  new, validate, plan, emit, build, profiles, caps, pack-drvblob, manual, schema
+PIPELINE  sources -> emit LOWL+glue -> lowlc -> nasm -> (ld/cc/llc) -> smoke
+          -> component factories -> bundle/
+EXECUTION MODES   aot | vm | hybrid   (system-wide execution.mode; per-service exec)
+KERNEL IMPL KINDS lowl | llvm | msil | jvm | hybrid
+  lowl  native LOWL substrate (verified AOT path)
+  llvm  real compilable LLVM IR (hosted lane: llc + clang)
+  msil/jvm  managed image + native host loader (scaffold; needs runtime)
+  hybrid    native substrate + selected managed lanes
+RUNTIME LANES     native | llvm | msil | jvm (hosted personalities, tiers 2/3)
+SOURCES           local | repos | proprietary(license-gated) | cloud(s3/gcs/azure)
+  resolved into <work>/sources/, SHA-384 verified; remote fetch opt-in (--fetch)
+FACTORIES         gen_container, gcgen, gen_desktop, gen_webserver, gen_kernel
+  ordered pre/post stages; command templates overridable per definition
+COMMANDS  new validate plan emit build sources factories profiles caps
+          pack-drvblob manual schema
 BUILD
-  python3 gen_lowl.py build kernel.yaml --boot hosted   # CI self-tests
-  python3 gen_lowl.py build kernel.yaml                 # long64 image
-  make -C <name>.build run                              # QEMU
-BRING-UP (QEMU)
+  python3 gen_lowl.py build kernel.yaml --boot hosted          # LOWL CI self-tests
+  python3 gen_lowl.py build kernel.yaml --boot hosted \\
+      --set kernel.implementation=llvm                         # LLVM lane
+  python3 gen_lowl.py build kernel.yaml                        # long64 image
+  python3 gen_lowl.py build kernel.yaml --fetch                # fetch sources + run factories
+VERIFY (run hosted first)
+  exit code = failed self-tests (0 = pass)
   qemu-system-x86_64 -drive format=raw,file=bundle/kernel.img -serial stdio -m 64
-  qemu-system-x86_64 -d int,cpu_reset -no-reboot ...      # debug exceptions
-NOTES
-  Generated LOWL stays in lowlc v2.1.0 implemented subset. Privileged/indirect
-  work is NASM glue resolved against kernel.asm labels; no compiler edits.
+NOTES  Generated LOWL stays in lowlc v2.1.0 implemented subset; privileged work
+       is NASM glue resolved against kernel.asm labels. MSIL/JVM bare-metal needs
+       the runtime host substrate. TCP/TLS/NVMe/SMP/KMS are functional-minimal.
 """
-YAML_SCHEMA="""# genlowl/v1 -- full input format (all keys; user YAML wins over profile)
+YAML_SCHEMA="""# genlowl/v1 -- full input format (user YAML wins over profile defaults)
 schema: genlowl/v1
 name: aurora
 version: 0.1.0
-profile: desktop            # minimal|desktop|server|gaming|robot|industrial
-target:
-  arch: x86_64
-  board: pc64
-  boot: long64              # long64|hosted|multiboot2
-  cpu: nehalem
-  simd: sse                 # sse|avx|avx512
-  memory_mb: 64             # even, 2..1024
-  stack: "0x90000"          # 16-byte aligned
-  smp: 1
+profile: desktop              # minimal|desktop|server|gaming|robot|industrial
+target: {arch: x86_64, board: pc64, boot: long64, cpu: nehalem, simd: sse, memory_mb: 64, stack: "0x90000", smp: 1}
 kernel:
-  scheduler: priority_rr    # priority_rr|edf
+  scheduler: priority_rr      # priority_rr|edf
   tick_hz: 1000
   posix: true
-  bringup: full             # minimal|full (full = arch glue + phases C/E)
+  bringup: full               # minimal|full
   preempt: true
   paging: true
-  quantum_ms: 10
+  implementation: hybrid      # lowl|llvm|msil|jvm|hybrid
   watchdog_ms: 0
   max_procs: 64
   max_drivers: 32
+execution:
+  mode: hybrid                # aot|vm|hybrid  (system-wide)
+  default_runtime: native     # native|llvm|msil|jvm
+runtimes:
+  lanes:
+    - {kind: llvm, version: "15", opt: 2}
+    - {kind: jvm, version: "17"}
+    - {kind: msil, version: "8"}
 drivers:
-  model: hybrid             # native|linux_adapter|windows_adapter|hybrid
+  model: hybrid               # native|linux_adapter|windows_adapter|hybrid
   devices:
     - {id: com1, class: serial, backend: native, io: {base: "0x3F8", irq: 4}}
-    - {id: disk0, class: block, backend: native, mmio: {base: "0xFE000000"}}
     - {id: host0, class: block, backend: linux_adapter, host_path: "/tmp/disk.img"}
-display:
-  server: cppux             # cppux|wayland|x11|headless
-  fb: {width: 1024, height: 768, bpp: 32}
+display: {server: cppux, fb: {width: 1024, height: 768, bpp: 32}}
 security:
   model: capability
   secure_boot: true
-  encryption: {suite: cnsa2, at_rest: true}   # cnsa2|cnsa1|classic
+  encryption: {suite: cnsa2, at_rest: true}
   sandbox: {default: confined}
   quotas: {default: {cpu_pct: 50, mem_mb: 512, disk_mb: 4096}}
   directories:
     - {path: /system, mask: rx, immutable: true}
     - {path: /home, mask: rwx, quota_mb: 8192}
-  dormancy: {idle_seconds: 300, action: freeze}  # freeze|throttle|revoke
-fs:
-  type: ramfs               # ramfs|ext2|fat32
-  mount: [{path: /, fs: ramfs}]
-net:
-  enabled: false
-  mac: "52:54:00:12:34:56"
-  ip: "10.0.2.15"
-  gw: "10.0.2.2"
-  mask: "255.255.255.0"
-  tls: genetic_cipher       # genetic_cipher|none
+  dormancy: {idle_seconds: 300, action: freeze}
+fs: {type: ramfs, mount: [{path: /, fs: ramfs}]}
+net: {enabled: false, mac: "52:54:00:12:34:56", ip: "10.0.2.15", tls: genetic_cipher}
 services:
-  - {name: gencontainer, tier: 2, caps: [fs.read, fs.write, data.query]}
+  - {name: gencontainer, tier: 2, caps: [fs.read, fs.write, data.query], exec: hybrid, runtime: llvm}
+  - {name: gen_webserver, tier: 2, caps: [net.server, fs.read], exec: vm, runtime: jvm}
+sources:
+  local:
+    - {id: mylib, path: lib/mylib.library}
+  repos:
+    - {id: lowl, uri: "https://github.com/amatarazzoconsulting/lowl", ref: main}
+  proprietary:
+    - {id: vendor_drv, uri: "https://vendor.example/drv", license: "Vendor-EULA", license_accept: true, sha384: "..."}
+  cloud:
+    - {id: datasets, provider: s3, uri: "s3://bucket/prefix", sha384: "..."}
+factories:
+  pipeline:
+    - gen_container
+    - gcgen
+    - {name: gen_desktop, command: "python3 {base}/gen_desktop/cppux-build.py --definition {bundle}/definition.yaml --out {workdir}/desktop"}
 libraries: {paths: ["lib/*.library"], export: glob}
 components:
   - {name: pci_whitelist, source: data/pci.csv, key: vendor}
@@ -1610,6 +1818,8 @@ build:
   nasm: nasm
   ld: ld
   cc: cc
+  llc: llc
+  clang: clang
   sign: {tool: gcgen, command: "{base}/gcgen sign {artifact} {output}"}
 """
 def main(argv=None):
@@ -1622,12 +1832,14 @@ def main(argv=None):
     pr.add_argument("--profile",default="desktop",choices=list(PROFILES)); pr.add_argument("--force",action="store_true"); pr.set_defaults(fn=cmd_new)
     pr=sub.add_parser("validate"); common(pr,boot=False); pr.set_defaults(fn=cmd_validate)
     pr=sub.add_parser("plan"); common(pr); pr.set_defaults(fn=cmd_plan)
-    pr=sub.add_parser("emit"); common(pr); pr.add_argument("-o","--workdir"); pr.set_defaults(fn=cmd_emit)
+    pr=sub.add_parser("emit"); common(pr); pr.add_argument("-o","--workdir"); pr.add_argument("--fetch",action="store_true"); pr.set_defaults(fn=cmd_emit)
     pr=sub.add_parser("build"); common(pr); pr.add_argument("-o","--workdir")
     pr.add_argument("--dry-run",action="store_true"); pr.add_argument("--no-smoke",action="store_true")
-    pr.add_argument("--lowlc"); pr.add_argument("--nasm"); pr.add_argument("--ld"); pr.add_argument("--cc"); pr.set_defaults(fn=cmd_build)
-    pr=sub.add_parser("pack-drvblob"); pr.add_argument("binary"); pr.add_argument("--base",default="0x100000")
-    pr.add_argument("--offsets",required=True); pr.add_argument("-o","--out",default="driver.drvblob"); pr.set_defaults(fn=cmd_pack_drvblob)
+    pr.add_argument("--fetch",action="store_true"); pr.add_argument("--skip-factories",action="store_true")
+    pr.add_argument("--lowlc"); pr.add_argument("--nasm"); pr.add_argument("--ld"); pr.add_argument("--cc"); pr.add_argument("--llc"); pr.add_argument("--clang"); pr.set_defaults(fn=cmd_build)
+    pr=sub.add_parser("sources"); common(pr,boot=False); pr.add_argument("-o","--workdir"); pr.add_argument("--fetch",action="store_true"); pr.set_defaults(fn=cmd_sources)
+    pr=sub.add_parser("factories"); common(pr,boot=False); pr.add_argument("-o","--workdir"); pr.add_argument("--run",action="store_true"); pr.set_defaults(fn=cmd_factories)
+    pr=sub.add_parser("pack-drvblob"); pr.add_argument("binary"); pr.add_argument("--base",default="0x100000"); pr.add_argument("--offsets",required=True); pr.add_argument("-o","--out",default="driver.drvblob"); pr.set_defaults(fn=cmd_pack_drvblob)
     pr=sub.add_parser("profiles"); pr.set_defaults(fn=cmd_profiles)
     pr=sub.add_parser("caps"); pr.set_defaults(fn=cmd_caps)
     pr=sub.add_parser("manual"); pr.set_defaults(fn=cmd_manual)
@@ -1638,4 +1850,3 @@ def main(argv=None):
     return 0
 if __name__=="__main__":
     sys.exit(main())
-```
