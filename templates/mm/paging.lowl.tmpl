@@ -1,0 +1,22 @@
+// templates/mm/paging.lowl.tmpl -- no tokens
+// tier: generated, QEMU bring-up pending
+static paging_enabled: u64=0
+static kernel_pml4: u64=0
+fn paging_init():
+    kernel_pml4=mm_alloc_page()
+    if kernel_pml4==0: panic("no page for PML4")
+    memset(kernel_pml4 as ptr<u8>,0,4096)
+    paging_enabled=1
+fn address_space_new() -> u64:
+    let root=mm_alloc_page()
+    if root==0: return 0
+    memset(root as ptr<u8>,0,4096)
+    return root
+fn mmap_sys(addr: u64, len: u64, prot: u64) -> i64:
+    let p=proc_ptrs[current]
+    if cap_check(p.caps,CAP_MEM_MAP)==false: return -13
+    let pages=(len+4095)/4096
+    for i in 0..pages:
+        let a=mm_alloc_for(p)
+        if a==0: return -12
+    return addr as i64
