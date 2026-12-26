@@ -1,0 +1,42 @@
+// templates/core/console.lowl.tmpl
+// tokens: @@CONSOLE_MODE@@, @@CONSOLE_SERIAL@@
+static vga: mmio_ptr<u16> = 0xB8000 as mmio_ptr<u16>
+static kcursor: u64 = 0
+static console_mode: u64 = @@CONSOLE_MODE@@
+static console_serial: u64 = @@CONSOLE_SERIAL@@
+static log_buf: array<u8, 8192>
+static log_len: u64 = 0
+fn serial_init():
+    if console_mode==0: return
+    port_write8(0x3F9,0); port_write8(0x3FB,0x80); port_write8(0x3F8,1)
+    port_write8(0x3F9,0); port_write8(0x3FB,0x03); port_write8(0x3FA,0xC7); port_write8(0x3FC,0x0B)
+fn serial_putc(ch: u8):
+    let mut g: u64=0
+    while (port_read8(0x3FD)&0x20)==0:
+        g=g+1
+        if g>100000: return
+    port_write8(0x3F8,ch)
+fn kputc(ch: u8):
+    if console_mode==0:
+        log_buf[log_len%8192]=ch; log_len=log_len+1; return
+    let color=(0x0F<<8) as u16
+    if ch==10: kcursor=kcursor+(80-(kcursor%80))
+    else:
+        vga[kcursor]=color|(ch as u16); kcursor=kcursor+1
+    if kcursor>=2000: kcursor=0
+    if console_serial==1:
+        if ch==10: serial_putc(13)
+        serial_putc(ch)
+fn kprint(s: string):
+    for ch in s: kputc(ch as u8)
+fn kprint_dec(v: u64):
+    if v==0: kputc(48); return
+    let mut d: array<u8,20>; let mut i: u64=0; let mut t=v
+    while t>0: d[i]=(t%10) as u8; t=t/10; i=i+1
+    for j in i..0 step -1: kputc(48+d[j-1])
+fn kprint_hex(v: u64):
+    kprint("0x")
+    for k in 0..16:
+        let n=(v>>((15-k)*4))&15
+        if n<10: kputc(48+(n as u8))
+        else: kputc(87+(n as u8))
