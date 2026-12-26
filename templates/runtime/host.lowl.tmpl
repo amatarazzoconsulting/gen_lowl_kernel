@@ -1,0 +1,36 @@
+// templates/runtime/host.lowl.tmpl
+// token: @@SYS_EXEC@@
+static EXEC_AOT: u64=0
+static EXEC_VM: u64=1
+static EXEC_HYBRID: u64=2
+static LANE_NATIVE: u64=0
+static LANE_LLVM: u64=1
+static LANE_MSIL: u64=2
+static LANE_JVM: u64=3
+struct RuntimeBinding:
+    svc: string
+    exec_mode: u64
+    lane: u64
+    entry: u64
+static rt_bindings: array<RuntimeBinding, 32>
+static rt_binding_count: u64=0
+static system_exec_mode: u64=@@SYS_EXEC@@
+fn runtime_bind(svc: string, exec_mode: u64, lane: u64, entry: u64):
+    if rt_binding_count>=32: return
+    rt_bindings[rt_binding_count].svc=svc
+    rt_bindings[rt_binding_count].exec_mode=exec_mode
+    rt_bindings[rt_binding_count].lane=lane
+    rt_bindings[rt_binding_count].entry=entry
+    rt_binding_count=rt_binding_count+1
+fn runtime_host_invoke(idx: u64) -> i64:
+    if idx>=rt_binding_count: return -19
+    let b=&rt_bindings[idx]
+    if b.exec_mode==EXEC_AOT: return 0
+    if cap_check(proc_ptrs[current].caps,CAP_VM_EXEC)==false: return -13
+    if b.lane==LANE_LLVM: return 0
+    if b.lane==LANE_MSIL: return -38
+    if b.lane==LANE_JVM: return -38
+    return -38
+fn exec_dispatch(idx: u64) -> i64:
+    if system_exec_mode==EXEC_AOT: return 0
+    return runtime_host_invoke(idx)
