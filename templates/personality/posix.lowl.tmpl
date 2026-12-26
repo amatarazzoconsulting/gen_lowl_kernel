@@ -1,0 +1,26 @@
+// templates/personality/posix.lowl.tmpl -- no tokens
+fn posix_syscall(num: u64, a1: u64, a2: u64, a3: u64) -> i64:
+    let p=proc_ptrs[current]
+    switch num:
+        case 0:
+            if cap_check(p.caps,CAP_FS_READ)==false: return -13
+            return vfs_read(a1 as i64,a2 as ptr<u8>,a3)
+        case 1:
+            if a1==1 or a1==2:
+                if cap_check(p.caps,CAP_FS_WRITE)==false: return -13
+                let buf=a2 as ptr<u8>
+                for i in 0..a3: kputc(buf[i])
+                return a3 as i64
+            return vfs_write(a1 as i64,a2 as ptr<u8>,a3)
+        case 2:
+            if cap_check(p.caps,CAP_FS_READ)==false: return -13
+            return vfs_open(a1 as ptr<u8>,a2)
+        case 3: return vfs_close(a1 as i64)
+        case 9: return mmap_sys(a1,a2,a3)
+        case 12: return -12
+        case 24:
+            let mut pid=schedule(); return 0
+        case 39: return p.pid as i64
+        case 60: proc_exit(p.pid); let mut pid2=schedule(); return 0
+        case 41: return sock_sys(a1,a2,a3)
+        default: return -38
