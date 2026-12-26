@@ -1,0 +1,15 @@
+// templates/drivers/drvblob.lowl.tmpl -- no tokens
+// tier: loader generated; runtime bring-up pending
+static DRVBLOB_MAGIC: u64=0x4C4F574C44525631
+struct DrvBlob:
+    magic: u64
+    version: u64
+    slots: u64
+fn drvblob_load(addr: u64, shim_out: u64) -> u64:
+    let b=addr as ptr<DrvBlob>
+    if b.magic!=DRVBLOB_MAGIC: return 0
+    if b.version!=1: return 0
+    let slots=(addr+24) as ptr<u64>
+    let out=shim_out as ptr<u64>
+    for i in 0..6: out[i]=slots[i]
+    return 1
