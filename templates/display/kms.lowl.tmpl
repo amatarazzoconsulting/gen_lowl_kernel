@@ -1,0 +1,8 @@
+// templates/display/kms.lowl.tmpl
+// tokens: @@FB_W@@, @@FB_H@@
+// tier: scaffold; KMS modeset needs real GPU/DRM bring-up
+static kms_w: u64=@@FB_W@@
+static kms_h: u64=@@FB_H@@
+fn kms_init():
+    kprint("[kms] "); kprint_dec(kms_w); kprint("x"); kprint_dec(kms_h); kprint("\n")
+fn kms_flip(addr: u64): fb.addr=addr
