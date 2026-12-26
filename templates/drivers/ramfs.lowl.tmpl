@@ -51,4 +51,16 @@ fn vfs_read(fd: i64, buf: ptr<u8>, len: u64) -> i64:
     return r as i64
 fn vfs_write(fd: i64, buf: ptr<u8>, len: u64) -> i64:
     if fd<0 or fd>=64: return -9
-    if f
+    if fdescs[fd as u64].used==0: return -9
+    let n=&vnodes[fdescs[fd as u64].node]
+    if n.is_dir==1: return -21
+    let pos=fdescs[fd as u64].pos
+    if pos+len>4096: return -28
+    let dst=n.data as ptr<u8>
+    for i in 0..len: dst[pos+i]=buf[i]
+    fdescs[fd as u64].pos=pos+len
+    if pos+len>n.size: n.size=pos+len
+    return len as i64
+fn vfs_close(fd: i64) -> i64:
+    if fd<0 or fd>=64: return -9
+    fdescs[fd as u64].used=0; return 0
