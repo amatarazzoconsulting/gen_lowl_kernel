@@ -1,0 +1,34 @@
+// templates/sched/code.lowl.tmpl
+// tokens: @@MAX_PROCS@@, @@KSTACK_SIZE@@, @@SCHED_BODY@@, @@WATCHDOG_TICK_CALL@@
+fn proc_init(p: ptr<Process>, pid: u64, uid: u64, name: string, prio: u64, caps: u64):
+    p.pid=pid; p.uid=uid; p.state=PROC_READY; p.priority=prio; p.caps=caps
+    p.cpu_quota=default_cpu_quota; p.cpu_used=0
+    p.mem_quota_pages=default_mem_pages; p.mem_used_pages=0
+    p.idle_ticks=0; p.deadline=0; p.name=name
+    p.kstack=(&kstack_pool[0] as u64)+(pid%@@MAX_PROCS@@)*@@KSTACK_SIZE@@+@@KSTACK_SIZE@@
+    p.ctx_sp=p.kstack; p.page_root=0; p.exec_mode=0; p.runtime=0
+fn spawn(name: string, uid: u64, prio: u64, caps: u64) -> u64:
+    if proc_count>=@@MAX_PROCS@@: return 0
+    let p=&proc_pool[proc_count]
+    proc_init(p,next_pid,uid,name,prio,caps)
+    proc_ptrs[proc_count]=p; proc_count=proc_count+1; next_pid=next_pid+1
+    return p.pid
+fn proc_find(pid: u64) -> ptr<Process>:
+    for i in 0..proc_count:
+        if proc_ptrs[i].pid==pid: return proc_ptrs[i]
+    return null
+fn proc_exit(pid: u64):
+    let p=proc_find(pid)
+    if p!=null: p.state=PROC_DEAD
+@@SCHED_BODY@@
+fn tick():
+    tick_count=tick_count+1
+    for i in 0..proc_count:
+        let p=proc_ptrs[i]
+        if p.state==PROC_RUNNING:
+            p.cpu_used=p.cpu_used+1
+            if p.cpu_used>=p.cpu_quota: p.state=PROC_READY; p.cpu_used=0; need_resched=1
+        elif p.state==PROC_READY or p.state==PROC_WAITING:
+            p.idle_ticks=p.idle_ticks+1
+            if dormancy_ticks>0 and p.idle_ticks>=dormancy_ticks: dormancy_apply(p)
+@@WATCHDOG_TICK_CALL@@
