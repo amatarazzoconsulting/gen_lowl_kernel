@@ -1,5 +1,5 @@
-// templates/sched/code.lowl.tmpl
-// tokens: @@MAX_PROCS@@, @@KSTACK_SIZE@@, @@SCHED_BODY@@, @@WATCHDOG_TICK_CALL@@
+// templates/sched/code.lowl.tmpl -- separate-module variant
+// tokens: @@MAX_PROCS@@, @@KSTACK_SIZE@@, @@WATCHDOG_TICK_CALL@@
 fn proc_init(p: ptr<Process>, pid: u64, uid: u64, name: string, prio: u64, caps: u64):
     p.pid=pid; p.uid=uid; p.state=PROC_READY; p.priority=prio; p.caps=caps
     p.cpu_quota=default_cpu_quota; p.cpu_used=0
@@ -20,7 +20,6 @@ fn proc_find(pid: u64) -> ptr<Process>:
 fn proc_exit(pid: u64):
     let p=proc_find(pid)
     if p!=null: p.state=PROC_DEAD
-@@SCHED_BODY@@
 fn tick():
     tick_count=tick_count+1
     for i in 0..proc_count:
