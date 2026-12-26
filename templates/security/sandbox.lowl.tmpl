@@ -1,0 +1,9 @@
+// templates/security/sandbox.lowl.tmpl
+// token: @@SANDBOX_CONF@@
+static sandbox_default: u64=@@SANDBOX_CONF@@
+fn sandbox_allow(p: ptr<Process>, num: u64) -> bool:
+    if sandbox_default==0: return true
+    if num==60: return true
+    if num==0 or num==1: return cap_check(p.caps,CAP_FS_READ) or cap_check(p.caps,CAP_FS_WRITE)
+    if num==41: return cap_check(p.caps,CAP_NET_CLIENT) or cap_check(p.caps,CAP_NET_SERVER)
+    return cap_check(p.caps,CAP_SYS_ADMIN)
