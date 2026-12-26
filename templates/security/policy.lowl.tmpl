@@ -1,0 +1,42 @@
+// templates/security/policy.lowl.tmpl
+// tokens: @@CAP_CONSTS@@, @@MAX_DIRS@@, @@DORMANCY_TICKS@@, @@DORMANCY_ACTION@@,
+//         @@CPU_QUOTA_TICKS@@, @@MEM_QUOTA_PAGES@@, @@CAP_NAME_SWITCH@@
+@@CAP_CONSTS@@
+static DIR_R: u64=4
+static DIR_W: u64=2
+static DIR_X: u64=1
+static dir_paths: array<string, @@MAX_DIRS@@>
+static dir_masks: array<u64, @@MAX_DIRS@@>
+static dir_immutable: array<u64, @@MAX_DIRS@@>
+static dir_quota_mb: array<u64, @@MAX_DIRS@@>
+static dir_rule_count: u64=0
+static dormancy_ticks: u64=@@DORMANCY_TICKS@@
+static dormancy_action: u64=@@DORMANCY_ACTION@@
+static default_cpu_quota: u64=@@CPU_QUOTA_TICKS@@
+static default_mem_pages: u64=@@MEM_QUOTA_PAGES@@
+fn dir_add(path: string, mask: u64, imm: u64, q: u64):
+    if dir_rule_count>=@@MAX_DIRS@@: return
+    dir_paths[dir_rule_count]=path; dir_masks[dir_rule_count]=mask
+    dir_immutable[dir_rule_count]=imm; dir_quota_mb[dir_rule_count]=q
+    dir_rule_count=dir_rule_count+1
+fn cap_check(mask: u64, cap: u64) -> bool: return (mask&cap)!=0
+fn dir_check(path: string, uid: u64, want: u64) -> bool:
+    let mut best: i64=-1; let mut bl: u64=0
+    for i in 0..dir_rule_count:
+        if path_prefix(path,dir_paths[i]):
+            let l=str_len(dir_paths[i])
+            if l>=bl: best=i as i64; bl=l
+    if best<0: return false
+    let r=best as u64
+    if dir_immutable[r]==1 and (want&DIR_W)!=0: return false
+    if uid==0: return true
+    return (dir_masks[r]&want)!=0
+fn dormancy_apply(p: ptr<Process>):
+    if dormancy_action==1: p.state=PROC_FROZEN
+    elif dormancy_action==2:
+        if p.priority>1: p.priority=p.priority/2
+        p.idle_ticks=0
+    elif dormancy_action==3: p.caps=0; p.state=PROC_FROZEN
+fn cap_name(cap: u64) -> string:
+@@CAP_NAME_SWITCH@@
+    return "unknown"
