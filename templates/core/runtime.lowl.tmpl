@@ -1,0 +1,29 @@
+// templates/core/runtime.lowl.tmpl -- no tokens
+fn memcpy(dst: ptr<u8>, src: ptr<u8>, n: u64):
+    for i in 0..n: dst[i]=src[i]
+fn memset(dst: ptr<u8>, val: u8, n: u64):
+    for i in 0..n: dst[i]=val
+fn memcmp(a: ptr<u8>, b: ptr<u8>, n: u64) -> i64:
+    for i in 0..n:
+        if a[i]<b[i]: return -1
+        if a[i]>b[i]: return 1
+    return 0
+fn str_len(s: string) -> u64:
+    let mut n: u64=0
+    for ch in s: n=n+1
+    return n
+fn str_eq(a: string, b: string) -> bool:
+    let la=str_len(a)
+    if la!=str_len(b): return false
+    for i in 0..la:
+        if a[i]!=b[i]: return false
+    return true
+fn path_prefix(path: string, prefix: string) -> bool:
+    let lp=str_len(prefix)
+    if str_len(path)<lp: return false
+    for i in 0..lp:
+        if path[i]!=prefix[i]: return false
+    return true
+fn panic(msg: string):
+    kprint("[PANIC] "); kprint(msg); kprint("\n")
+    while true: asm("pause")
