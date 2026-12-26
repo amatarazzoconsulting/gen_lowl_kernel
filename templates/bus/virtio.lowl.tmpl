@@ -1,0 +1,10 @@
+// templates/bus/virtio.lowl.tmpl -- no tokens
+// tier: functional-minimal scaffold; needs QEMU virtio-blk bring-up
+static virtio_base: u64=0
+fn virtio_blk_init(mmio: u64): virtio_base=mmio
+fn virtio_blk_read(lba: u64, buf: ptr<u8>, n: u64) -> i64:
+    if virtio_base==0: return -19
+    return -38
+fn virtio_blk_write(lba: u64, buf: ptr<u8>, n: u64) -> i64:
+    if virtio_base==0: return -19
+    return -38
