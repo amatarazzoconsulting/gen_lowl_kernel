@@ -1,0 +1,106 @@
+// templates/drivers/plane.lowl.tmpl
+// token: @@MAX_DRIVERS@@
+static DRV_OK: u64=0
+static DRV_ENOSYS: i64=-38
+static DRV_ENODEV: i64=-19
+abstract class DeviceDriver:
+    public:
+        virtual fn probe() -> u64
+        virtual fn start() -> u64
+        virtual fn stop()
+        virtual fn read(buf: ptr<u8>, len: u64) -> i64
+        virtual fn write(buf: ptr<u8>, len: u64) -> i64
+        virtual fn control(cmd: u64, arg: u64) -> i64
+class SerialDriver extends DeviceDriver:
+    private: base: u64
+    public:
+        fn new(base: u64) -> SerialDriver: this.base=base; return this
+        override fn probe() -> u64:
+            port_write8(this.base+4,0x10); port_write8(this.base,0xA5)
+            if port_read8(this.base)==0xA5: port_write8(this.base+4,0x03); return DRV_OK
+            return 1
+        override fn start() -> u64: port_write8(this.base+3,0x03); return DRV_OK
+        override fn stop(): port_write8(this.base+1,0)
+        override fn read(buf: ptr<u8>, len: u64) -> i64:
+            if (port_read8(this.base+5)&1)==0: return 0
+            buf[0]=port_read8(this.base); return 1
+        override fn write(buf: ptr<u8>, len: u64) -> i64:
+            let mut sent: u64=0
+            for i in 0..len:
+                let mut g: u64=0
+                while (port_read8(this.base+5)&0x20)==0:
+                    g=g+1
+                    if g>100000: return sent as i64
+                port_write8(this.base,buf[i]); sent=sent+1
+            return sent as i64
+        override fn control(cmd: u64, arg: u64) -> i64: return DRV_ENOSYS
+class StubDriver extends DeviceDriver:
+    public:
+        fn new() -> StubDriver: return this
+        override fn probe() -> u64: return DRV_OK
+        override fn start() -> u64: return DRV_OK
+        override fn stop(): let mut x: u64=0
+        override fn read(buf: ptr<u8>, len: u64) -> i64: return DRV_ENOSYS
+        override fn write(buf: ptr<u8>, len: u64) -> i64: return DRV_ENOSYS
+        override fn control(cmd: u64, arg: u64) -> i64: return DRV_ENOSYS
+static drv_shim: u64=0
+static drv_slot: u64=0
+static drv_a1: u64=0
+static drv_a2: u64=0
+static drv_a3: u64=0
+static drv_ret: i64=0
+static drv_path: u64=0
+fn drv_call(shim: u64, slot: u64, a1: u64, a2: u64, a3: u64) -> i64:
+    drv_shim=shim; drv_slot=slot; drv_a1=a1; drv_a2=a2; drv_a3=a3
+    asm("call lowl_drv_call")
+    return drv_ret
+class LinuxAdapterDriver extends DeviceDriver:
+    private: shim: u64
+        handle: u64
+    public:
+        fn new(shim: u64) -> LinuxAdapterDriver: this.shim=shim; this.handle=0; return this
+        override fn probe() -> u64:
+            let r=drv_call(this.shim,0,0,drv_path,0)
+            if r<0: return 1
+            this.handle=r as u64; return DRV_OK
+        override fn start() -> u64: return drv_call(this.shim,1,this.handle,0,0) as u64
+        override fn stop(): let r=drv_call(this.shim,2,this.handle,0,0)
+        override fn read(buf: ptr<u8>, len: u64) -> i64: return drv_call(this.shim,3,this.handle,buf as u64,len)
+        override fn write(buf: ptr<u8>, len: u64) -> i64: return drv_call(this.shim,4,this.handle,buf as u64,len)
+        override fn control(cmd: u64, arg: u64) -> i64: return drv_call(this.shim,5,this.handle,cmd,arg)
+class WindowsAdapterDriver extends DeviceDriver:
+    private: shim: u64
+        handle: u64
+    public:
+        fn new(shim: u64) -> WindowsAdapterDriver: this.shim=shim; this.handle=0; return this
+        override fn probe() -> u64:
+            let r=drv_call(this.shim,0,0,drv_path,0)
+            if r<0: return 1
+            this.handle=r as u64; return DRV_OK
+        override fn start() -> u64: return drv_call(this.shim,1,this.handle,0,0) as u64
+        override fn stop(): let r=drv_call(this.shim,2,this.handle,0,0)
+        override fn read(buf: ptr<u8>, len: u64) -> i64: return drv_call(this.shim,3,this.handle,buf as u64,len)
+        override fn write(buf: ptr<u8>, len: u64) -> i64: return drv_call(this.shim,4,this.handle,buf as u64,len)
+        override fn control(cmd: u64, arg: u64) -> i64: return drv_call(this.shim,5,this.handle,cmd,arg)
+static driver_ptrs: array<ptr<DeviceDriver>, @@MAX_DRIVERS@@>
+static driver_ids: array<u64, @@MAX_DRIVERS@@>
+static driver_count: u64=0
+fn register_driver(id: u64, d: ptr<DeviceDriver>) -> u64:
+    if driver_count>=@@MAX_DRIVERS@@: return 0
+    driver_ptrs[driver_count]=d; driver_ids[driver_count]=id; driver_count=driver_count+1; return 1
+fn drivers_probe_all() -> u64:
+    let mut ok: u64=0
+    for i in 0..driver_count:
+        if driver_ptrs[i].probe()==DRV_OK: ok=ok+1
+    return ok
+fn drivers_start_all():
+    for i in 0..driver_count:
+        let mut r=driver_ptrs[i].start()
+fn driver_write(id: u64, buf: ptr<u8>, len: u64) -> i64:
+    for i in 0..driver_count:
+        if driver_ids[i]==id: return driver_ptrs[i].write(buf,len)
+    return DRV_ENODEV
+fn driver_read(id: u64, buf: ptr<u8>, len: u64) -> i64:
+    for i in 0..driver_count:
+        if driver_ids[i]==id: return driver_ptrs[i].read(buf,len)
+    return DRV_ENODEV
