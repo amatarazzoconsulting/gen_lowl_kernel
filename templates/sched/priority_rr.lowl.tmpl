@@ -1,0 +1,15 @@
+// templates/sched/priority_rr.lowl.tmpl -- no tokens
+fn schedule() -> u64:
+    if proc_count==0: return 0
+    let mut best: i64=-1; let mut bp: u64=0
+    for k in 0..proc_count:
+        let i=(current+1+k)%proc_count
+        let p=proc_ptrs[i]
+        if p.state==PROC_READY:
+            if best<0 or p.priority>bp: best=i as i64; bp=p.priority
+    if best<0: return 0
+    let c=proc_ptrs[current]
+    if c.state==PROC_RUNNING: c.state=PROC_READY
+    current=best as u64
+    let n=proc_ptrs[current]; n.state=PROC_RUNNING; n.idle_ticks=0
+    return n.pid
