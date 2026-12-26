@@ -1,0 +1,5 @@
+// templates/fs/block.lowl.tmpl -- no tokens
+fn block_read(dev: u64, lba: u64, buf: ptr<u8>, count: u64) -> i64:
+    return driver_read(dev,buf,count*512)
+fn block_write(dev: u64, lba: u64, buf: ptr<u8>, count: u64) -> i64:
+    return driver_write(dev,buf,count*512)
