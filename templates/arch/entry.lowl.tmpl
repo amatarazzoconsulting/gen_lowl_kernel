@@ -1,0 +1,37 @@
+// templates/arch/entry.lowl.tmpl
+// token: @@PIT_DIV@@
+static arch_gdt: array<u64, 8>
+static arch_gdt_desc: array<u8, 16>
+static arch_idt: array<u64, 512>
+static arch_idt_desc: array<u8, 16>
+static arch_tss: array<u8, 104>
+static kernel_stack: array<u8, 16384>
+static kernel_stack_top: u64=0
+static scratch_rsp: u64=0
+static tick_hz_div: u64=@@PIT_DIV@@
+static irq_ticks: u64=0
+static cr2_tmp: u64=0
+fn isr_dispatch(vec: u64, err: u64):
+    if vec==32:
+        irq_ticks=irq_ticks+1
+        tick()
+        need_resched=1
+        asm("mov al, 0x20")
+        asm("out 0x20, al")
+    elif vec==33:
+        let sc=port_read8(0x60)
+        input_push(sc as u64)
+        asm("mov al, 0x20")
+        asm("out 0x20, al")
+    elif vec==14:
+        asm("mov rax, cr2")
+        asm("mov @@cr2_tmp@@, rax")
+        kprint("[pf] at "); kprint_hex(cr2_tmp); kprint("\n")
+        panic("page fault")
+    else:
+        kprint("[exc] vec "); kprint_dec(vec); kprint("\n")
+        panic("cpu exception")
+fn arch_init():
+    kernel_stack_top=(&kernel_stack[0] as u64)+16384
+    asm("call lowl_arch_init")
+    asm("sti")
