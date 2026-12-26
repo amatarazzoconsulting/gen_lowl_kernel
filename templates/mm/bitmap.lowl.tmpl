@@ -1,0 +1,29 @@
+// templates/mm/bitmap.lowl.tmpl
+// tokens: @@MM_WORDS@@, @@MM_PAGES@@
+static mm_bitmap: array<u64, @@MM_WORDS@@>
+static mm_total_pages: u64 = @@MM_PAGES@@
+static mm_free_pages: u64 = 0
+fn mm_mark_used(p: u64): mm_bitmap[p/64]=mm_bitmap[p/64]|(1<<(p%64))
+fn mm_mark_free(p: u64): mm_bitmap[p/64]=mm_bitmap[p/64]&~(1<<(p%64))
+fn mm_is_free(p: u64) -> bool: return (mm_bitmap[p/64]&(1<<(p%64)))==0
+fn mm_init():
+    for w in 0..@@MM_WORDS@@: mm_bitmap[w]=0
+    for p in 0..512: mm_mark_used(p)
+    mm_free_pages=mm_total_pages-512
+fn mm_alloc_page() -> u64:
+    for w in 0..@@MM_WORDS@@:
+        if mm_bitmap[w]!=0xFFFFFFFFFFFFFFFF:
+            for b in 0..64:
+                let p=w*64+b
+                if mm_is_free(p):
+                    mm_mark_used(p); mm_free_pages=mm_free_pages-1; return p*4096
+    return 0
+fn mm_free_page(addr: u64):
+    let p=addr/4096
+    if p>=512 and p<mm_total_pages:
+        if mm_is_free(p)==false: mm_mark_free(p); mm_free_pages=mm_free_pages+1
+fn mm_alloc_for(p: ptr<Process>) -> u64:
+    if p.mem_used_pages>=p.mem_quota_pages: return 0
+    let a=mm_alloc_page()
+    if a!=0: p.mem_used_pages=p.mem_used_pages+1
+    return a
