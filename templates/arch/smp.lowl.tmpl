@@ -1,0 +1,10 @@
+// templates/arch/smp.lowl.tmpl
+// token: @@SMP@@
+// tier: scaffold; AP startup needs APIC/INIT-SIPI bring-up
+static smp_cpus: u64=@@SMP@@
+fn apic_init():
+    if smp_cpus<=1: return
+    kprint("[apic] init\n")
+fn smp_boot_aps():
+    if smp_cpus<=1: return
+    kprint("[smp] AP startup (bring-up)\n")
