@@ -1,0 +1,16 @@
+// templates/net/net.lowl.tmpl
+// token: @@NET_ENABLED@@
+// tier: scaffold; TCP/TLS needs genetic_cipher + full stack bring-up
+static net_enabled: u64=@@NET_ENABLED@@
+fn net_init():
+    if net_enabled==0: return
+    kprint("[net] up\n")
+fn sock_sys(domain: u64, typ: u64, proto: u64) -> i64:
+    let p=proc_ptrs[current]
+    if typ==1:
+        if cap_check(p.caps,CAP_NET_CLIENT)==false and cap_check(p.caps,CAP_NET_SERVER)==false: return -13
+    return -38
+fn net_send(buf: ptr<u8>, len: u64) -> i64:
+    if net_enabled==0: return -19
+    return -38
+fn tls_record_encrypt(buf: ptr<u8>, len: u64) -> i64: return -38
