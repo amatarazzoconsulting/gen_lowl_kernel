@@ -1,0 +1,19 @@
+// templates/service/supervisor.lowl.tmpl -- no tokens
+struct SvcState:
+    name: string
+    pid: u64
+    restarts: u64
+    healthy: u64
+static svc_states: array<SvcState, 32>
+static svc_state_count: u64=0
+fn supervisor_register(name: string, pid: u64):
+    if svc_state_count>=32: return
+    svc_states[svc_state_count].name=name
+    svc_states[svc_state_count].pid=pid
+    svc_states[svc_state_count].restarts=0
+    svc_states[svc_state_count].healthy=1
+    svc_state_count=svc_state_count+1
+fn supervisor_tick():
+    for i in 0..svc_state_count:
+        let p=proc_find(svc_states[i].pid)
+        if p==null or p.state==PROC_DEAD: svc_states[i].healthy=0
