@@ -1,0 +1,54 @@
+// templates/fs/ramfs.lowl.tmpl -- no tokens
+struct VNode:
+    used: u64
+    is_dir: u64
+    size: u64
+    data: u64
+    name: string
+struct FileDesc:
+    used: u64
+    node: u64
+    pos: u64
+    flags: u64
+static vnodes: array<VNode, 256>
+static fdescs: array<FileDesc, 64>
+static vnode_count: u64=0
+fn vfs_init():
+    for i in 0..256: vnodes[i].used=0
+    for i in 0..64: fdescs[i].used=0
+    let root=vfs_create("/",1)
+fn vfs_create(name: string, is_dir: u64) -> u64:
+    if vnode_count>=256: return 0
+    let n=&vnodes[vnode_count]
+    n.used=1; n.is_dir=is_dir; n.size=0; n.name=name
+    if is_dir==0: n.data=mm_alloc_page()
+    vnode_count=vnode_count+1
+    return vnode_count-1
+fn vfs_lookup(name: string) -> i64:
+    for i in 0..vnode_count:
+        if vnodes[i].used==1 and str_eq(vnodes[i].name,name): return i as i64
+    return -1
+fn vfs_open(path: ptr<u8>, flags: u64) -> i64:
+    let name=path as string
+    let idx=vfs_lookup(name)
+    if idx<0: idx=vfs_create(name,0) as i64
+    for f in 0..64:
+        if fdescs[f].used==0:
+            fdescs[f].used=1; fdescs[f].node=idx as u64; fdescs[f].pos=0; fdescs[f].flags=flags
+            return f as i64
+    return -24
+fn vfs_read(fd: i64, buf: ptr<u8>, len: u64) -> i64:
+    if fd<0 or fd>=64: return -9
+    if fdescs[fd as u64].used==0: return -9
+    let n=&vnodes[fdescs[fd as u64].node]
+    if n.is_dir==1: return -21
+    let pos=fdescs[fd as u64].pos
+    let mut r: u64=0
+    let src=n.data as ptr<u8>
+    while pos+r<n.size and r<len:
+        buf[r]=src[pos+r]; r=r+1
+    fdescs[fd as u64].pos=pos+r
+    return r as i64
+fn vfs_write(fd: i64, buf: ptr<u8>, len: u64) -> i64:
+    if fd<0 or fd>=64: return -9
+    if f
