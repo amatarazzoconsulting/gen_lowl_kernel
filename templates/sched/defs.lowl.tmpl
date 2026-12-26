@@ -1,0 +1,33 @@
+// templates/sched/defs.lowl.tmpl
+// tokens: @@MAX_PROCS@@, @@KSTACK_BYTES@@
+static PROC_READY: u64=1
+static PROC_RUNNING: u64=2
+static PROC_WAITING: u64=3
+static PROC_FROZEN: u64=4
+static PROC_DEAD: u64=5
+struct Process:
+    pid: u64
+    uid: u64
+    state: u64
+    priority: u64
+    caps: u64
+    cpu_quota: u64
+    cpu_used: u64
+    mem_quota_pages: u64
+    mem_used_pages: u64
+    idle_ticks: u64
+    deadline: u64
+    kstack: u64
+    ctx_sp: u64
+    page_root: u64
+    exec_mode: u64
+    runtime: u64
+    name: string
+static proc_pool: array<Process, @@MAX_PROCS@@>
+static proc_ptrs: array<ptr<Process>, @@MAX_PROCS@@>
+static proc_count: u64=0
+static current: u64=0
+static next_pid: u64=1
+static tick_count: u64=0
+static need_resched: u64=0
+static kstack_pool: array<u8, @@KSTACK_BYTES@@>
