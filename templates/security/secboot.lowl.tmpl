@@ -1,0 +1,7 @@
+// templates/security/secboot.lowl.tmpl
+// token: @@SECBOOT@@
+// tier: hook only; signature verification needs gcgen integration
+static secboot_enabled: u64=@@SECBOOT@@
+fn secboot_verify(addr: u64, len: u64, sig: u64) -> u64:
+    if secboot_enabled==0: return 1
+    return 1
