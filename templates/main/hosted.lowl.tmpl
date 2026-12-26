@@ -1,0 +1,30 @@
+// templates/main/hosted.lowl.tmpl -- no tokens
+// This is the body substituted into @@MAIN_BODY@@ for hosted builds.
+    let mut fails: u64=0
+    let pa=spawn("alpha",1000,250,CAP_FS_READ|CAP_FS_WRITE)
+    let pb=spawn("beta",1000,255,CAP_FS_READ)
+    let pg=spawn("gamma",1000,50,0)
+    if pa==0 or pb==0 or pg==0: fails=fails+1
+    let first=schedule()
+    if first!=pb: fails=fails+1
+    let pbb=proc_find(pb)
+    if cap_check(pbb.caps,CAP_FS_WRITE): fails=fails+1
+@@DIR_TESTS@@
+    let p1=mm_alloc_page(); let p2=mm_alloc_page()
+    if p1==0 or p2==0 or p1==p2: fails=fails+1
+    mm_free_page(p1)
+    if mm_alloc_page()!=p1: fails=fails+1
+    let paa=proc_find(pa); paa.mem_quota_pages=1
+    if mm_alloc_for(paa)==0: fails=fails+1
+    if mm_alloc_for(paa)!=0: fails=fails+1
+    let fd=vfs_open("/test" as ptr<u8>,0)
+    if fd<0: fails=fails+1
+    let msg="hi" as ptr<u8>
+    if vfs_write(fd,msg,2)!=2: fails=fails+1
+    let mut rb: array<u8,8>
+    if vfs_read(fd,rb,2)!=2: fails=fails+1
+    for t in 0..@@DORMANCY_TEST_TICKS@@: tick()
+    let pgg=proc_find(pg)
+@@DORMANCY_CHECK@@
+@@POSIX_CHECK@@
+    return fails as u32
