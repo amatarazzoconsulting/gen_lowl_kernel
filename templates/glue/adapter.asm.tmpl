@@ -1,0 +1,36 @@
+; templates/glue/adapter.asm.tmpl
+; 6-slot driver shim dispatch. Hosted builds also link bridge_linux.o.
+; @@linux_fill@@ resolves to lowl_linux_fill_shim via resolve_glue_symbols().
+bits 64
+section .text
+extern @@drv_shim@@, @@drv_slot@@, @@drv_a1@@, @@drv_a2@@, @@drv_a3@@, @@drv_ret@@
+extern @@linux_fill@@
+global lowl_drv_call, lowl_linux_shim_init
+lowl_drv_call:
+    push rbp
+    mov rbp,rsp
+    push rbx
+    mov rax,[@@drv_shim@@]
+    mov rcx,[@@drv_slot@@]
+    mov rax,[rax+rcx*8]
+    test rax,rax
+    jz .null
+    mov rdi,[@@drv_a1@@]
+    mov rsi,[@@drv_a2@@]
+    mov rdx,[@@drv_a3@@]
+    call rax
+    jmp .done
+.null:
+    mov rax,-19
+.done:
+    mov [@@drv_ret@@],rax
+    pop rbx
+    pop rbp
+    ret
+lowl_linux_shim_init:
+    push rbp
+    mov rbp,rsp
+    mov rdi,[@@drv_shim@@]
+    call @@linux_fill@@
+    pop rbp
+    ret
