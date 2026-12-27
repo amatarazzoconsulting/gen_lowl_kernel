@@ -10,7 +10,7 @@
 [![Status](https://img.shields.io/badge/status-prototype-yellow.svg)](#verification--bring-up)
 
 > **A YAML-driven kernel factory for the LOWL systems language — building toward NEBULA OS on Intel x86-64.**
-> 
+
 `gen_lowl` turns a single declarative YAML definition into a bootable LOWL kernel: it merges a hardware/use-case **profile**, validates the design, loads **external LOWL/NASM/C templates**, emits LOWL modules + NASM glue, drives the `lowlc` compiler and `nasm`/`ld`, runs self-tests, resolves sources, calls your component factories, and produces a signed, hash-manifested **bundle** ready for an image stage.
 
 It is the LOWL-native sibling of `gen_kernel`, and the orchestrator that ties together the rest of the ecosystem: **cppux / gen_desktop**, **GenContainer / gen_container**, **genetic_cipher / gcgen**, and **gen_webserver**.
@@ -21,24 +21,39 @@ It is the LOWL-native sibling of `gen_kernel`, and the orchestrator that ties to
 
 ## Table of contents
 
-  * What it does
-  * How it works
-  * Templates
-  * Verification & bring-up
-  * Requirements
-  * Install
-  * Quick start
-  * Examples
-  * CLI reference
-  * YAML reference
-  * Execution modes & runtime lanes
-  * Driver adapter model
-  * Security model
-  * Sources
-  * Factory integration
-  * Bundle output
-  * Roadmap
-  * License
+- [What it does](#what-it-does)
+- [How it works](#how-it-works)
+- [Templates](#templates)
+  - [Resolution order](#resolution-order)
+  - [Tree (36 files)](#tree-36-files)
+  - [Token substitution](#token-substitution)
+  - [Tier status](#tier-status)
+  - [Editing templates](#editing-templates)
+- [Verification & bring-up](#verification--bring-up)
+- [Requirements](#requirements)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Examples](#examples)
+  - [1. Minimal bootable kernel](#1-minimal-bootable-kernel)
+  - [2. Desktop with the native cppux shell](#2-desktop-with-the-native-cppux-shell)
+  - [3. Headless server — hybrid execution, JVM web tier](#3-headless-server--hybrid-execution-jvm-web-tier)
+  - [4. Real-time AI robot (EDF + watchdog + telemetry)](#4-real-time-ai-robot-edf--watchdog--telemetry)
+  - [5. Industrial machine — immutable /system, deny-by-default](#5-industrial-machine--immutable-system-deny-by-default)
+  - [6. Gaming platform (AVX lane, low latency)](#6-gaming-platform-avx-lane-low-latency)
+  - [7. LLVM implementation lane (hosted)](#7-llvm-implementation-lane-hosted)
+  - [8. Linux / Windows driver adapters](#8-linux--windows-driver-adapters)
+  - [9. Sources — proprietary + cloud, verified](#9-sources--proprietary--cloud-verified)
+  - [10. Factory pipeline + signed bundle](#10-factory-pipeline--signed-bundle)
+- [CLI reference](#cli-reference)
+- [YAML reference](#yaml-reference)
+- [Execution modes & runtime lanes](#execution-modes--runtime-lanes)
+- [Driver adapter model](#driver-adapter-model)
+- [Security model](#security-model)
+- [Sources](#sources)
+- [Factory integration](#factory-integration)
+- [Bundle output](#bundle-output)
+- [Roadmap](#roadmap)
+- [License](#license)
 
 ---
 
@@ -178,7 +193,7 @@ python3 gen_lowl.py build kernel.yaml --boot hosted --templates ./templates
 
 ## Verification & bring-up
 
-`gen_lowl` is a **factory**: it emits every subsystem, but a full OS is a large effort. Subsystems are tiered honestly (see the per-template tier table above):
+`gen_lowl` is a **factory**: it emits every subsystem, but a full OS is a large effort. Subsystems are tiered honestly (see the [per-template tier table](#tier-status)):
 
 **Always run the hosted lane first** as the smoke gate before trusting a bare-metal image:
 
@@ -411,50 +426,50 @@ Root keys: `schema` (must be `genlowl/v1`), `name`, `version`, `profile`. User Y
 
 ### `profile`
 
-Value | Intent
----|---
-`minimal` | Smallest bootable kernel
-`desktop` | cppux shell, POSIX, hybrid exec
-`server` | Headless, strict quotas, VM-friendly
-`gaming` | Low-latency AOT, AVX, GPU slot
-`robot` | EDF real-time, watchdog, telemetry
-`industrial` | RT machinery, immutable `/system`, deny net
+| Value | Intent |
+|---|---|
+| `minimal` | Smallest bootable kernel |
+| `desktop` | cppux shell, POSIX, hybrid exec |
+| `server` | Headless, strict quotas, VM-friendly |
+| `gaming` | Low-latency AOT, AVX, GPU slot |
+| `robot` | EDF real-time, watchdog, telemetry |
+| `industrial` | RT machinery, immutable `/system`, deny net |
 
 ### `target`
 
-Key | Type / default | Description
----|---|---
-`arch` | `x86_64` | Only x86-64 is supported by `lowlc`
-`board` | `pc64` | Board label (profile hint)
-`boot` | `long64` | `long64` | `hosted` | `multiboot2`
-`cpu` | `nehalem` | Baseline microarchitecture
-`simd` | `sse` | `sse` | `avx` | `avx512` (entry enables XSAVE state)
-`memory_mb` | `64` | Identity-map MiB; even, 2..1024
-`stack` | `"0x90000"` | Initial stack top; 16-byte aligned
-`smp` | `1` | CPU count (SMP is bring-up tier)
+| Key | Type / default | Description |
+|---|---|---|
+| `arch` | `x86_64` | Only x86-64 is supported by `lowlc` |
+| `board` | `pc64` | Board label (profile hint) |
+| `boot` | `long64` | `long64` \| `hosted` \| `multiboot2` |
+| `cpu` | `nehalem` | Baseline microarchitecture |
+| `simd` | `sse` | `sse` \| `avx` \| `avx512` (entry enables XSAVE state) |
+| `memory_mb` | `64` | Identity-map MiB; even, 2..1024 |
+| `stack` | `"0x90000"` | Initial stack top; 16-byte aligned |
+| `smp` | `1` | CPU count (SMP is bring-up tier) |
 
 ### `kernel`
 
-Key | Type / default | Description
----|---|---
-`scheduler` | `priority_rr` | `priority_rr` | `edf` (real-time) — selects `templates/sched/priority_rr.lowl.tmpl` or `templates/sched/edf.lowl.tmpl`
-`tick_hz` | `100` | Timer frequency
-`posix` | `false` | Emit the POSIX personality (Linux syscall numbers) — loads `templates/personality/posix.lowl.tmpl`
-`bringup` | `minimal` | `minimal` | `full` (full = arch glue + phases C/E)
-`preempt` | `false` | Preemptive scheduling intent
-`paging` | `true` | Emit paging + address spaces + mmap — loads `templates/mm/paging.lowl.tmpl`
-`quantum_ms` | `10` | Scheduling quantum
-`implementation` | `lowl` | `lowl` | `llvm` | `msil` | `jvm` | `hybrid`
-`watchdog_ms` | `0` | RT deadline watchdog (0 = off); enables `templates/sched/watchdog.lowl.tmpl`
-`max_procs` | `64` | Process pool size
-`max_drivers` | `32` | Driver registry size
+| Key | Type / default | Description |
+|---|---|---|
+| `scheduler` | `priority_rr` | `priority_rr` \| `edf` (real-time) — selects `templates/sched/priority_rr.lowl.tmpl` or `templates/sched/edf.lowl.tmpl` |
+| `tick_hz` | `100` | Timer frequency |
+| `posix` | `false` | Emit the POSIX personality (Linux syscall numbers) — loads `templates/personality/posix.lowl.tmpl` |
+| `bringup` | `minimal` | `minimal` \| `full` (full = arch glue + phases C/E) |
+| `preempt` | `false` | Preemptive scheduling intent |
+| `paging` | `true` | Emit paging + address spaces + mmap — loads `templates/mm/paging.lowl.tmpl` |
+| `quantum_ms` | `10` | Scheduling quantum |
+| `implementation` | `lowl` | `lowl` \| `llvm` \| `msil` \| `jvm` \| `hybrid` |
+| `watchdog_ms` | `0` | RT deadline watchdog (0 = off); enables `templates/sched/watchdog.lowl.tmpl` |
+| `max_procs` | `64` | Process pool size |
+| `max_drivers` | `32` | Driver registry size |
 
 ### `execution`
 
-Key | Type / default | Description
----|---|---
-`mode` | `aot` | `aot` | `vm` | `hybrid` (system-wide)
-`default_runtime` | `native` | `native` | `llvm` | `msil` | `jvm`
+| Key | Type / default | Description |
+|---|---|---|
+| `mode` | `aot` | `aot` \| `vm` \| `hybrid` (system-wide) |
+| `default_runtime` | `native` | `native` \| `llvm` \| `msil` \| `jvm` |
 
 ### `runtimes.lanes[]`
 
@@ -462,10 +477,10 @@ Each: `{kind, version, opt, entry}`. `kind` ∈ `native|llvm|msil|jvm`. Declares
 
 ### `drivers`
 
-Key | Type / default | Description
----|---|---
-`model` | `native` | `native` | `linux_adapter` | `windows_adapter` | `hybrid`
-`devices[]` | list | See below
+| Key | Type / default | Description |
+|---|---|---|
+| `model` | `native` | `native` \| `linux_adapter` \| `windows_adapter` \| `hybrid` |
+| `devices[]` | list | See below |
 
 Each device: `{id, class, backend, io{base,irq}, mmio{base}, host_path, match}`.
 
@@ -476,47 +491,47 @@ Each device: `{id, class, backend, io{base,irq}, mmio{base}, host_path, match}`.
 
 ### `display`
 
-Key | Type / default | Description
----|---|---
-`server` | `headless` | `cppux` | `wayland` | `x11` | `headless`
-`fb` | `{width,height,bpp}` | Framebuffer descriptor (default 1024×768×32)
+| Key | Type / default | Description |
+|---|---|---|
+| `server` | `headless` | `cppux` \| `wayland` \| `x11` \| `headless` |
+| `fb` | `{width,height,bpp}` | Framebuffer descriptor (default 1024×768×32) |
 
 ### `security`
 
-Key | Type / default | Description
----|---|---
-`model` | `capability` | Security model
-`secure_boot` | `true` | Enable the secure-boot verify hook (gcgen) — loads `templates/security/secboot.lowl.tmpl`
-`encryption.suite` | `cnsa2` | `cnsa2` | `cnsa1` | `classic` (maps to genetic_cipher)
-`encryption.at_rest` | `true` | Encrypt-at-rest intent
-`sandbox.default` | `confined` | `confined` | `off` (seccomp-like syscall filter) — loads `templates/security/sandbox.lowl.tmpl`
-`quotas.default` | `{cpu_pct,mem_mb,disk_mb}` | Per-process default quotas
-`directories[]` | list | `{path, mask, immutable, quota_mb}` — longest-prefix ACLs
-`dormancy.idle_seconds` | `300` | Idle threshold (0 = disabled)
-`dormancy.action` | `freeze` | `freeze` | `throttle` | `revoke`
+| Key | Type / default | Description |
+|---|---|---|
+| `model` | `capability` | Security model |
+| `secure_boot` | `true` | Enable the secure-boot verify hook (gcgen) — loads `templates/security/secboot.lowl.tmpl` |
+| `encryption.suite` | `cnsa2` | `cnsa2` \| `cnsa1` \| `classic` (maps to genetic_cipher) |
+| `encryption.at_rest` | `true` | Encrypt-at-rest intent |
+| `sandbox.default` | `confined` | `confined` \| `off` (seccomp-like syscall filter) — loads `templates/security/sandbox.lowl.tmpl` |
+| `quotas.default` | `{cpu_pct,mem_mb,disk_mb}` | Per-process default quotas |
+| `directories[]` | list | `{path, mask, immutable, quota_mb}` — longest-prefix ACLs |
+| `dormancy.idle_seconds` | `300` | Idle threshold (0 = disabled) |
+| `dormancy.action` | `freeze` | `freeze` \| `throttle` \| `revoke` |
 
 `mask` is `rwx`-style; `immutable: true` denies writes even to uid 0. Encryption suites:
 
-Suite | Symmetric | Hash | KEM | Signature
----|---|---|---|---
-`cnsa2` | AES-256-GCM | SHA-384 | ML-KEM-1024 | ML-DSA-87
-`cnsa1` | AES-256-GCM | SHA-384 | ECDH-P384 | ECDSA-P384
-`classic` | AES-256-GCM | SHA-512 | ECDH-P384 | RSA-3072
+| Suite | Symmetric | Hash | KEM | Signature |
+|---|---|---|---|---|
+| `cnsa2` | AES-256-GCM | SHA-384 | ML-KEM-1024 | ML-DSA-87 |
+| `cnsa1` | AES-256-GCM | SHA-384 | ECDH-P384 | ECDSA-P384 |
+| `classic` | AES-256-GCM | SHA-512 | ECDH-P384 | RSA-3072 |
 
 ### `fs`
 
-Key | Type / default | Description
----|---|---
-`type` | `ramfs` | `ramfs` | `ext2` | `fat32` (ext2/fat32 are bring-up)
-`mount[]` | list | `{path, fs}` mount table
+| Key | Type / default | Description |
+|---|---|---|
+| `type` | `ramfs` | `ramfs` \| `ext2` \| `fat32` (ext2/fat32 are bring-up) |
+| `mount[]` | list | `{path, fs}` mount table |
 
 ### `net`
 
-Key | Type / default | Description
----|---|---
-`enabled` | `false` | Emit the net subsystem — loads `templates/net/net.lowl.tmpl`
-`mac/ip/gw/mask` | strings | Static configuration
-`tls` | `genetic_cipher` | `genetic_cipher` | `none`
+| Key | Type / default | Description |
+|---|---|---|
+| `enabled` | `false` | Emit the net subsystem — loads `templates/net/net.lowl.tmpl` |
+| `mac/ip/gw/mask` | strings | Static configuration |
+| `tls` | `genetic_cipher` | `genetic_cipher` \| `none` |
 
 ### `services[]`
 
@@ -546,14 +561,14 @@ Either a **preset name** (`gen_container`, `gcgen`, `gen_desktop`, `gen_webserve
 
 ### `build`
 
-Key | Default | Description
----|---|---
-`optimize` | `2` | `lowlc -O` level (0–3)
-`backend` | `nasm` | `nasm` | `intel`
-`lowlc` | `lowlc.py` | Path to the LOWL compiler
-`nasm` / `ld` / `cc` | tools | Assembler / linker / C compiler
-`llc` / `clang` | tools | LLVM lane
-`sign` | `{tool,command}` | Signature step; `command` template with `{artifact}`, `{output}`, `{base}`, `{manifest}`
+| Key | Default | Description |
+|---|---|---|
+| `optimize` | `2` | `lowlc -O` level (0–3) |
+| `backend` | `nasm` | `nasm` \| `intel` |
+| `lowlc` | `lowlc.py` | Path to the LOWL compiler |
+| `nasm` / `ld` / `cc` | tools | Assembler / linker / C compiler |
+| `llc` / `clang` | tools | LLVM lane |
+| `sign` | `{tool,command}` | Signature step; `command` template with `{artifact}`, `{output}`, `{base}`, `{manifest}` |
 
 ---
 
@@ -641,20 +656,21 @@ MIT © 2026 Anthony Matarazzo. Part of the LOWL / NEBULA OS ecosystem.
 
 ---
 
-## Summary of README changes vs. the original
+## What changed vs. the previous README
 
-| Section | Original | Rewritten |
+| Item | Before | After |
 |---|---|---|
-| Header | No version-change note | Added **v0.5.0 change** paragraph: templates external, `gen_lowl.py` is orchestrator |
-| How it works | Pipeline diagram | Diagram now shows `templates/ ──► substitute @@TOKEN@@ ──► LOWL modules` |
-| **Templates** | Did not exist as a section | **New section**: resolution order, 36-file tree with tier emoji, token substitution, tier table, editing guidance |
-| Verification & bring-up | Tier table inline | Tier table moved to Templates section; verification text references per-template tiers |
-| Install | `pip install pyyaml` | Added note that `templates/` is in the repo and `lowlc.py` is in the `lowl` repo |
-| Quick start | 5 commands | Added `gen_lowl.py templates --templates ./templates` as first step; all `build` examples show `--templates` |
-| Examples | `build` without `--templates` | All `build`/`emit` examples include `--templates ./templates` |
-| CLI reference | No `--templates` flag | Added `--templates DIR` to every template-reading command; added `templates` command row |
-| YAML reference | Generic | Added "loads `templates/...`" annotations on `kernel.scheduler`, `kernel.posix`, `kernel.paging`, `kernel.watchdog_ms`, `security.secure_boot`, `security.sandbox.default`, `net.enabled` |
-| Bundle output | Manifest description | Added `templates` key in `manifest.json` example |
-| Roadmap | No v0.5.0 entry | Added **v0.5.0** milestone (external templates, `templates` command, tier labels) |
+| **Table of contents** | Plain bullet list, no links | Markdown link list with **anchors** for every section and every Example sub-heading |
+| **Blockquote continuation** | `> **...**` followed by a bare `>` line, then body text | Fixed: blockquote ends after the tagline; body text follows as normal paragraph |
+| **Profile table** | `Value \| Intent` with no leading `\|` | Proper GFM table with leading/trailing pipes |
+| **`target`, `kernel`, `execution`, `drivers`, `display`, `security`, `fs`, `net`, `build` tables** | Missing leading `\|` and sometimes only header+separator | All converted to proper GFM tables with leading/trailing pipes and `\|`-escaped `|` in enum values |
+| **Encryption suites table** | Missing leading `\|` | Proper GFM table |
+| **In-section cross-reference** | "see the per-template tier table above" | "see the [per-template tier table](#tier-status)" — now a working link |
+| Everything else | — | Unchanged |
 
-The README is now consistent with the v0.5.0 `gen_lowl.py`, the `MANUAL` string, and the 36-file `templates/` tree. The one remaining caveat — the three loader fixes — is called out explicitly in the Templates section's tier table note, so the README does not overclaim.
+### Anchor notes
+
+The anchors follow GitHub's slug rules:
+- Spaces → `-`; punctuation (`&`, `—`, `.`, `/`, `+`, `,`) dropped; multiple hyphens collapse.
+- Examples: `## Verification & bring-up` → `#verification--bring-up`; `### 5. Industrial machine — immutable /system, deny-by-default` → `#5-industrial-machine--immutable-system-deny-by-default`.
+- If you rename any heading, update the matching TOC link. The `#tier-status` link inside *Verification & bring-up* is the only in-body cross-reference and must stay in sync with the `### Tier status` heading.
