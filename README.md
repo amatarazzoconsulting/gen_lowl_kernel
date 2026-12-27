@@ -654,19 +654,6 @@ One abstract `DeviceDriver` vtable (`probe/start/stop/read/write/control`) with 
 MIT © 2026 Anthony Matarazzo. Part of the LOWL / NEBULA OS ecosystem.
 ```
 
----
-
-## What changed vs. the previous README
-
-| Item | Before | After |
-|---|---|---|
-| **Table of contents** | Plain bullet list, no links | Markdown link list with **anchors** for every section and every Example sub-heading |
-| **Blockquote continuation** | `> **...**` followed by a bare `>` line, then body text | Fixed: blockquote ends after the tagline; body text follows as normal paragraph |
-| **Profile table** | `Value \| Intent` with no leading `\|` | Proper GFM table with leading/trailing pipes |
-| **`target`, `kernel`, `execution`, `drivers`, `display`, `security`, `fs`, `net`, `build` tables** | Missing leading `\|` and sometimes only header+separator | All converted to proper GFM tables with leading/trailing pipes and `\|`-escaped `|` in enum values |
-| **Encryption suites table** | Missing leading `\|` | Proper GFM table |
-| **In-section cross-reference** | "see the per-template tier table above" | "see the [per-template tier table](#tier-status)" — now a working link |
-| Everything else | — | Unchanged |
 
 ### Anchor notes
 
