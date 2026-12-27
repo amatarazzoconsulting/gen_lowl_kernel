@@ -375,7 +375,8 @@ class Emitter:
         for n,p in [("display","display/fb"),("net","net/net"),("secboot","security/secboot"),
                     ("sandbox","security/sandbox"),("supervisor","service/supervisor")]:
             self.modules.append((n,L.render(p,tok)))
-        if to_int(d["kernel"].get("watchdog_ms",0)): self.modules.append(("watchdog","sched/watchdog",L.render("sched/watchdog",tok)) if False else ("watchdog",L.render("sched/watchdog",tok)))
+        if to_int(d["kernel"].get("watchdog_ms",0)): 
+          self.modules.append(("watchdog", L.render("sched/watchdog", tok)))
         if full: self.modules.append(("arch",L.render("arch/entry",tok)))
         self.modules.append(("tables","\n".join(tb)+"\n"+tok["RUNTIME_INIT"]+"\n"))
         self.modules.append(("main",L.render("main/kernel_main",tok)))
