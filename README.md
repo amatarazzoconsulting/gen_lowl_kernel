@@ -1,8 +1,16 @@
-
 # gen_lowl
 
-> **A YAML-driven kernel factory for the LOWL systems language — building toward NEBULA OS on Intel x86-64.**
+[![Version](https://img.shields.io/badge/version-0.5.0-blue.svg)](https://github.com/amatarazzoconsulting/gen_lowl_kernel/releases)
+[![Schema](https://img.shields.io/badge/schema-genlowl%2Fv1-2ea44f.svg)](#yaml-reference)
+[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.8%2B-3776ab.svg?logo=python&logoColor=white)](https://www.python.org/)
+[![Target](https://img.shields.io/badge/target-x86--64-lightgrey.svg)](#target)
+[![LOWL](https://img.shields.io/badge/language-LOWL-orange.svg)](https://github.com/amatarazzoconsulting/lowl)
+[![Templates](https://img.shields.io/badge/templates-external-ff69b4.svg)](#templates)
+[![Status](https://img.shields.io/badge/status-prototype-yellow.svg)](#verification--bring-up)
 
+> **A YAML-driven kernel factory for the LOWL systems language — building toward NEBULA OS on Intel x86-64.**
+> 
 `gen_lowl` turns a single declarative YAML definition into a bootable LOWL kernel: it merges a hardware/use-case **profile**, validates the design, loads **external LOWL/NASM/C templates**, emits LOWL modules + NASM glue, drives the `lowlc` compiler and `nasm`/`ld`, runs self-tests, resolves sources, calls your component factories, and produces a signed, hash-manifested **bundle** ready for an image stage.
 
 It is the LOWL-native sibling of `gen_kernel`, and the orchestrator that ties together the rest of the ecosystem: **cppux / gen_desktop**, **GenContainer / gen_container**, **genetic_cipher / gcgen**, and **gen_webserver**.
