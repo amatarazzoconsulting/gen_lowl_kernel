@@ -1,10 +1,4 @@
-# `README.md` — gen_lowl v0.5.0 (External Templates)
 
-Below is the rewritten README reflecting the v0.5.0 external-template architecture. Drop it in place of the existing `README.md`.
-
----
-
-```markdown
 # gen_lowl
 
 > **A YAML-driven kernel factory for the LOWL systems language — building toward NEBULA OS on Intel x86-64.**
