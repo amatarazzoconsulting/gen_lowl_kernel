@@ -1,0 +1,192 @@
+; templates/glue/arch.asm.tmpl
+; GDT/IDT/TSS/PIC/PIT/EFER/syscall + ISR stubs.
+; @@SYMBOL@@ tokens are resolved against kernel.asm labels.
+bits 64
+section .text
+extern @@arch_idt@@, @@arch_tss@@, @@arch_gdt@@, @@arch_gdt_desc@@, @@arch_idt_desc@@
+extern @@kernel_stack_top@@, @@scratch_rsp@@, @@isr_dispatch@@, @@posix_syscall@@, @@tick_hz_div@@
+%macro SET_GATE 2
+    mov rax,%2
+    mov rbx,@@arch_idt@@
+    add rbx,%1*16
+    mov word [rbx],ax
+    mov word [rbx+2],0x08
+    mov byte [rbx+4],0
+    mov byte [rbx+5],0x8E
+    shr rax,16
+    mov word [rbx+6],ax
+    shr rax,16
+    mov dword [rbx+8],eax
+    mov dword [rbx+12],0
+%endmacro
+global lowl_arch_init
+lowl_arch_init:
+    cli
+    mov rax,[@@kernel_stack_top@@]
+    mov rbx,@@arch_tss@@
+    mov dword [rbx+4],eax
+    shr rax,32
+    mov dword [rbx+8],eax
+    mov rbx,@@arch_gdt@@
+    mov qword [rbx+0],0
+    mov rax,0x00209A0000000000
+    mov qword [rbx+8],rax
+    mov rax,0x0000920000000000
+    mov qword [rbx+16],rax
+    mov rax,0x0000F20000000000
+    mov qword [rbx+24],rax
+    mov rax,0x0020FA0000000000
+    mov qword [rbx+32],rax
+    mov rax,@@arch_tss@@
+    mov word [rbx+40],103
+    mov word [rbx+42],ax
+    shr rax,16
+    mov byte [rbx+44],al
+    mov byte [rbx+45],0x89
+    mov byte [rbx+46],0
+    shr rax,8
+    mov byte [rbx+47],al
+    shr rax,8
+    mov dword [rbx+48],eax
+    mov dword [rbx+52],0
+    mov rax,@@arch_gdt@@
+    mov [@@arch_gdt_desc@@+2],rax
+    mov word [@@arch_gdt_desc@@],55
+    lgdt [@@arch_gdt_desc@@]
+    mov ax,0x10
+    mov ds,ax
+    mov es,ax
+    mov ss,ax
+    mov ax,0x28
+    ltr ax
+    SET_GATE 0,isr_stub_0
+    SET_GATE 6,isr_stub_6
+    SET_GATE 8,isr_stub_8
+    SET_GATE 13,isr_stub_13
+    SET_GATE 14,isr_stub_14
+    SET_GATE 32,isr_stub_32
+    SET_GATE 33,isr_stub_33
+    mov rax,@@arch_idt@@
+    mov [@@arch_idt_desc@@+2],rax
+    mov word [@@arch_idt_desc@@],256*16-1
+    lidt [@@arch_idt_desc@@]
+    mov al,0x11
+    out 0x20,al
+    out 0xA0,al
+    mov al,0x20
+    out 0x21,al
+    mov al,0x28
+    out 0xA1,al
+    mov al,4
+    out 0x21,al
+    mov al,2
+    out 0xA1,al
+    mov al,1
+    out 0x21,al
+    out 0xA1,al
+    mov al,0xFC
+    out 0x21,al
+    mov al,0xFF
+    out 0xA1,al
+    mov al,0x34
+    out 0x43,al
+    mov ax,[@@tick_hz_div@@]
+    out 0x40,al
+    mov al,ah
+    out 0x40,al
+    mov ecx,0xC0000080
+    rdmsr
+    or eax,1
+    wrmsr
+    mov ecx,0xC0000081
+    mov edx,0x00000008
+    mov eax,0x00100000
+    wrmsr
+    mov ecx,0xC0000082
+    mov rax,lowl_syscall_entry
+    mov rdx,rax
+    shr rdx,32
+    wrmsr
+    mov ecx,0xC0000084
+    mov eax,0x200
+    xor edx,edx
+    wrmsr
+    ret
+%macro ISR_NOERR 1
+global isr_stub_%1
+isr_stub_%1:
+    push qword 0
+    push qword %1
+    jmp isr_common
+%endmacro
+%macro ISR_ERR 1
+global isr_stub_%1
+isr_stub_%1:
+    push qword %1
+    jmp isr_common
+%endmacro
+ISR_NOERR 0
+ISR_NOERR 6
+ISR_ERR 8
+ISR_ERR 13
+ISR_ERR 14
+ISR_NOERR 32
+ISR_NOERR 33
+isr_common:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rdi,[rsp+120]
+    mov rsi,[rsp+128]
+    call @@isr_dispatch@@
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp,16
+    iretq
+global lowl_syscall_entry
+lowl_syscall_entry:
+    swapgs
+    mov [@@scratch_rsp@@],rsp
+    mov rsp,[@@kernel_stack_top@@]
+    push rcx
+    push r11
+    push rax
+    push rdi
+    push rsi
+    push rdx
+    mov rdi,[rsp+24]
+    mov rsi,[rsp+16]
+    mov rdx,[rsp+8]
+    mov rcx,[rsp]
+    call @@posix_syscall@@
+    add rsp,32
+    pop r11
+    pop rcx
+    mov rsp,[@@scratch_rsp@@]
+    swapgs
+    o64 sysret
