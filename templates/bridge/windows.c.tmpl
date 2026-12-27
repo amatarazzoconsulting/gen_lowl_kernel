@@ -1,0 +1,12 @@
+/* templates/bridge/windows.c.tmpl -- hosted Windows adapter bridge
+ * Fills a 6-slot shim table: probe/start/stop/read/write/control.
+ * Requires a Windows host (MinGW or MSVC); not used for bare-metal. */
+#include <stdint.h>
+#include <windows.h>
+static int64_t win_probe(uint64_t u,uint64_t p){(void)u;HANDLE h=CreateFileA((const char*)p,GENERIC_READ|GENERIC_WRITE,0,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);if(h==INVALID_HANDLE_VALUE)return -(int64_t)GetLastError();return (int64_t)(uintptr_t)h;}
+static uint64_t win_start(uint64_t h){(void)h;return 0;}
+static uint64_t win_stop(uint64_t h){return CloseHandle((HANDLE)(uintptr_t)h)?0:(uint64_t)-1;}
+static int64_t win_read(uint64_t h,uint64_t b,uint64_t l){DWORD n=0;if(!ReadFile((HANDLE)(uintptr_t)h,(void*)b,(DWORD)l,&n,NULL))return -(int64_t)GetLastError();return n;}
+static int64_t win_write(uint64_t h,uint64_t b,uint64_t l){DWORD n=0;if(!WriteFile((HANDLE)(uintptr_t)h,(const void*)b,(DWORD)l,&n,NULL))return -(int64_t)GetLastError();return n;}
+static int64_t win_control(uint64_t h,uint64_t c,uint64_t a){DWORD n=0;if(!DeviceIoControl((HANDLE)(uintptr_t)h,(DWORD)c,(void*)a,0,NULL,0,&n,NULL))return -(int64_t)GetLastError();return n;}
+void lowl_windows_fill_shim(uint64_t out[6]){out[0]=(uint64_t)win_probe;out[1]=(uint64_t)win_start;out[2]=(uint64_t)win_stop;out[3]=(uint64_t)win_read;out[4]=(uint64_t)win_write;out[5]=(uint64_t)win_control;}
