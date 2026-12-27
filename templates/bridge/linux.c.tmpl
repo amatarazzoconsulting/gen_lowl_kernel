@@ -1,0 +1,15 @@
+/* templates/bridge/linux.c.tmpl -- hosted Linux adapter bridge
+ * Fills a 6-slot shim table: probe/start/stop/read/write/control.
+ * Linked with bridge_linux.o when drivers.model includes linux_adapter. */
+#include <stdint.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <errno.h>
+static int64_t linux_probe(uint64_t u,uint64_t p){(void)u;int fd=open((const char*)p,O_RDWR|O_CREAT,0644);return fd<0?-errno:fd;}
+static uint64_t linux_start(uint64_t h){(void)h;return 0;}
+static uint64_t linux_stop(uint64_t h){return close((int)h)==0?0:(uint64_t)-errno;}
+static int64_t linux_read(uint64_t h,uint64_t b,uint64_t l){ssize_t n=read((int)h,(void*)b,(size_t)l);return n<0?-errno:n;}
+static int64_t linux_write(uint64_t h,uint64_t b,uint64_t l){ssize_t n=write((int)h,(const void*)b,(size_t)l);return n<0?-errno:n;}
+static int64_t linux_control(uint64_t h,uint64_t c,uint64_t a){int r=ioctl((int)h,(unsigned long)c,(void*)a);return r<0?-errno:r;}
+void lowl_linux_fill_shim(uint64_t out[6]){out[0]=(uint64_t)linux_probe;out[1]=(uint64_t)linux_start;out[2]=(uint64_t)linux_stop;out[3]=(uint64_t)linux_read;out[4]=(uint64_t)linux_write;out[5]=(uint64_t)linux_control;}
