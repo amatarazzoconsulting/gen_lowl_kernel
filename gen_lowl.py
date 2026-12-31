@@ -65,8 +65,9 @@ class TemplateLoader:
     def path(self,name):
         # name may include subdirs: "sched/edf" -> templates/sched/edf.lowl.tmpl
         p=self.root/name
+        if p.is_file(): return p
         for ext in (".lowl.tmpl",".asm.tmpl",".c.tmpl",".ld.tmpl",".cfg.tmpl",".tmpl",".lowl",".asm",".c"):
-            q=p.with_suffix(p.suffix+ext) if p.suffix else Path(str(p)+ext)
+            q=Path(str(p)+ext)
             if q.is_file(): return q
         raise GenLowlError(f"template not found: '{name}' under {self.root} "
                            f"(tried .lowl.tmpl/.asm.tmpl/.c.tmpl/.ld.tmpl/.cfg.tmpl)")
@@ -74,11 +75,21 @@ class TemplateLoader:
         return self.path(name).read_text()
     def render(self,name,tok):
         t=self.read(name)
+        # Placeholder documentation in source comments is descriptive text,
+        # not an executable template token. Strip the delimiters on comment
+        # lines before substitution so comments cannot trigger false errors.
+        cleaned=[]
+        for line in t.splitlines():
+            stripped=line.lstrip()
+            if stripped.startswith(("//", ";")):
+                line=re.sub(r"@@([A-Za-z_][A-Za-z0-9_]*)@@", r"\1", line)
+            cleaned.append(line)
+        t="\n".join(cleaned)
         for k,v in tok.items():
             t=t.replace("@@"+k+"@@",str(v))
-        if "@@" in t:
-            missing=re.findall(r"@@(\w+)@@",t)
-            raise GenLowlError(f"template '{name}' has unresolved tokens: {missing}")
+        missing=re.findall(r"@@([A-Za-z_][A-Za-z0-9_]*)@@",t)
+        if missing:
+            raise GenLowlError(f"template '{name}' has unresolved tokens: {sorted(set(missing))}")
         return t.strip()+"\n"
     def list_all(self):
         if not self.root.is_dir(): return []
@@ -180,16 +191,27 @@ class Config:
         if to_int(k["tick_hz"])<1: self._err("tick_hz>=1")
         if k["scheduler"]=="edf" and not to_int(k.get("watchdog_ms",0)): self._warn("EDF without watchdog unsafe for machinery")
         if d["drivers"]["model"] not in ("native","linux_adapter","windows_adapter","hybrid"): self._err("drivers.model invalid")
+        device_ids=set()
         for i,dv in enumerate(d["drivers"]["devices"]):
-            if "id" not in dv or "class" not in dv: self._err(f"devices[{i}] needs id+class")
+            if "id" not in dv or "class" not in dv:
+                self._err(f"devices[{i}] needs id+class")
+                continue
+            ident=str(dv["id"])
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+",ident): self._err(f"devices[{i}].id must be a safe identifier")
+            if ident in device_ids: self._err(f"devices[{i}].id duplicate: {ident}")
+            device_ids.add(ident)
             if dv.get("class") not in ("serial","block","net","gpu","input","bus"): self._err(f"devices[{i}].class unknown")
+            backend=dv.get("backend", "native" if d["drivers"]["model"]=="hybrid" else d["drivers"]["model"])
+            if backend not in ("native","linux_adapter","windows_adapter"):
+                self._err(f"devices[{i}].backend invalid: {backend}")
         if d["display"]["server"] not in ("cppux","wayland","x11","headless"): self._err("display.server invalid")
         if s["encryption"]["suite"] not in SUITES: self._err("encryption.suite invalid")
         if s["dormancy"]["action"] not in ("freeze","throttle","revoke"): self._err("dormancy.action invalid")
         if not(1<=to_int(s["quotas"]["default"]["cpu_pct"])<=100): self._err("cpu_pct 1..100")
         for i,r in enumerate(s["directories"]):
             if not str(r.get("path","")).startswith("/"): self._err(f"directories[{i}].path absolute")
-        if d["fs"]["type"] not in ("ramfs","ext2","fat32"): self._err("fs.type: ramfs|ext2|fat32")
+        if d["fs"]["type"] != "ramfs":
+            self._err("fs.type: only ramfs is implemented; ext2 and fat32 are not yet supported")
         if d["net"]["tls"] not in ("genetic_cipher","none"): self._err("net.tls invalid")
         seen=set()
         for i,sv in enumerate(d["services"]):
@@ -204,6 +226,7 @@ class Config:
         for kind in ("local","repos","proprietary","cloud"):
             for i,src in enumerate(d["sources"].get(kind,[])):
                 if "id" not in src: self._err(f"sources.{kind}[{i}] needs id")
+                elif not re.fullmatch(r"[A-Za-z0-9_.-]+",str(src["id"])): self._err(f"sources.{kind}[{i}].id must be a safe path component")
                 if kind=="proprietary" and not src.get("license_accept"): self._warn(f"proprietary source '{src.get('id')}' not license-accepted; will be skipped")
                 if kind=="cloud" and src.get("provider") not in ("s3","gcs","azure"): self._err(f"sources.cloud[{i}].provider: s3|gcs|azure")
         for i,f in enumerate(d["factories"]["pipeline"]):
@@ -477,7 +500,7 @@ def emit_runtime_lanes(cfg,work):
         else:
             continue
         records.append({"kind":kind,"entry":str(entry),"path":str(d.relative_to(work)),
-                        "status":"real" if kind=="llvm" else "scaffold-needs-runtime"})
+                        "status":"demonstration-not-kernel-backend" if kind=="llvm" else "scaffold-needs-runtime"})
     (work/"lanes.json").write_text(json.dumps(records,indent=2)+"\n")
     return records
 
