@@ -11,7 +11,7 @@
 
 > **A YAML-driven kernel factory for the LOWL systems language — building toward NEBULA OS on Intel x86-64.**
 
-`gen_lowl` turns a single declarative YAML definition into a bootable LOWL kernel: it merges a hardware/use-case **profile**, validates the design, loads **external LOWL/NASM/C templates**, emits LOWL modules + NASM glue, drives the `lowlc` compiler and `nasm`/`ld`, runs self-tests, resolves sources, calls your component factories, and produces a signed, hash-manifested **bundle** ready for an image stage.
+`gen_lowl` turns a declarative YAML definition into generated LOWL source and build artifacts. Bootability depends on the selected lane and remains unverified for the supplied bare-metal image path: it merges a hardware/use-case **profile**, validates the design, loads **external LOWL/NASM/C templates**, emits LOWL modules + NASM glue, drives the `lowlc` compiler and `nasm`/`ld`, runs self-tests, resolves sources, calls your component factories, and produces a signed, hash-manifested **bundle** ready for an image stage.
 
 It is the LOWL-native sibling of `gen_kernel`, and the orchestrator that ties together the rest of the ecosystem: **cppux / gen_desktop**, **GenContainer / gen_container**, **genetic_cipher / gcgen**, and **gen_webserver**.
 
@@ -64,7 +64,7 @@ You describe **what** the system should be; `gen_lowl` generates **how** it is b
   * **One definition, many targets.** Desktop, server, gaming, real-time robot, industrial machinery — selected by a `profile` label, refined by explicit YAML.
   * **Three boot lanes.** `long64` (BIOS → long mode image), `hosted` (the kernel logic as a Linux process for CI self-tests), `multiboot2` (GRUB ELF, experimental).
   * **Three execution modes.** `aot`, `vm`, `hybrid` — system-wide **and** per service/application.
-  * **Multiple implementation kinds.** `lowl` (native), `llvm` (real IR), `msil` / `jvm` (managed images + host loader), `hybrid`.
+  * **Implementation selections.** `lowl` is the native compiler path. `llvm` currently emits a standalone hosted demonstration IR, not a translation of generated LOWL modules. `msil` / `jvm` are scaffolds; `hybrid` combines selected runtime-lane metadata with the LOWL kernel path.
   * **A real driver plane.** One abstract `DeviceDriver` vtable with `native`, `linux_adapter`, and `windows_adapter` backends.
   * **Security-first.** Capability mask, longest-prefix directory ACLs (immutable trees), CPU/memory quotas, a dormancy monitor, sandboxing, and a secure-boot hook wired to `genetic_cipher`.
   * **Integrated factory pipeline.** Calls `gen_container`, `gcgen`, `gen_desktop`, `gen_webserver`, `gen_kernel` as ordered stages.
@@ -178,7 +178,7 @@ Each `.lowl.tmpl` carries `@@TOKEN@@` placeholders filled by `Emitter.tok()` at 
 | 🟡 real code, needs QEMU | Generated, runtime bring-up pending | `mm/paging`, `security/secboot`, `drivers/drvblob` |
 | 🟠 scaffold | Structured stub + bring-up notes; not production-ready by design | `bus/virtio`, `arch/smp`, `display/kms`, `net/net` |
 
-> GREEN templates are expected to pass the hosted lane **once the three v0.5.0 loader fixes are applied** (watchdog 3-tuple, `@@SCHED_BODY@@` removal from `sched/code.lowl.tmpl`, and `TemplateLoader.path()` suffix handling). YELLOW and ORANGE are the bring-up backlog; no claim of "bug-free" applies to them.
+> Template colors are historical bring-up labels, not a claim that the complete subsystem is production-ready. The generator now tolerates placeholder documentation in comment lines and accepts explicit template filenames. Hosted source generation and LOWL compilation have been exercised across all six built-in profiles. Bare-metal assembly, linking, and QEMU boot have not been verified in this environment.
 
 ### Editing templates
 
@@ -473,7 +473,7 @@ Root keys: `schema` (must be `genlowl/v1`), `name`, `version`, `profile`. User Y
 
 ### `runtimes.lanes[]`
 
-Each: `{kind, version, opt, entry}`. `kind` ∈ `native|llvm|msil|jvm`. Declares managed-runtime personalities to embed/host for tiers 2/3. LLVM emits real IR; MSIL/JVM emit managed images + a native host loader (scaffold).
+Each: `{kind, version, opt, entry}`. `kind` ∈ `native|llvm|msil|jvm`. Declares managed-runtime personalities to embed/host for tiers 2/3. The current LLVM output is a standalone hosted demonstration and is not generated from the LOWL kernel modules. MSIL/JVM emit scaffolding; none is a production kernel backend.
 
 ### `drivers`
 
@@ -522,7 +522,7 @@ Each device: `{id, class, backend, io{base,irq}, mmio{base}, host_path, match}`.
 
 | Key | Type / default | Description |
 |---|---|---|
-| `type` | `ramfs` | `ramfs` \| `ext2` \| `fat32` (ext2/fat32 are bring-up) |
+| `type` | `ramfs` | `ramfs` only; ext2 and fat32 are rejected until implementations are added |
 | `mount[]` | list | `{path, fs}` mount table |
 
 ### `net`
@@ -578,7 +578,7 @@ Either a **preset name** (`gen_container`, `gcgen`, `gen_desktop`, `gen_webserve
   * **`vm`** — the native LOWL substrate hosts a managed-runtime layer; services run as bytecode images.
   * **`hybrid`** — per-service `exec` decides native vs managed.
 
-The kernel emits a `runtime_host` module (`templates/runtime/host.lowl.tmpl`) with `runtime_bind`, `exec_dispatch`, and `runtime_host_invoke`, gated by the `vm.exec` capability. **LLVM** is a real compilable lane; **MSIL/JVM** emit managed images + a native host loader and are scaffolds until the runtime substrate is complete.
+The kernel emits a `runtime_host` module (`templates/runtime/host.lowl.tmpl`) with `runtime_bind`, `exec_dispatch`, and `runtime_host_invoke`, gated by the `vm.exec` capability. **LLVM** is currently a separately compiled hosted demonstration, not a backend for the generated LOWL kernel; **MSIL/JVM** are scaffolds until their runtime substrates are implemented.
 
 ---
 
@@ -661,3 +661,25 @@ The anchors follow GitHub's slug rules:
 - Spaces → `-`; punctuation (`&`, `—`, `.`, `/`, `+`, `,`) dropped; multiple hyphens collapse.
 - Examples: `## Verification & bring-up` → `#verification--bring-up`; `### 5. Industrial machine — immutable /system, deny-by-default` → `#5-industrial-machine--immutable-system-deny-by-default`.
 - If you rename any heading, update the matching TOC link. The `#tier-status` link inside *Verification & bring-up* is the only in-body cross-reference and must stay in sync with the `### Tier status` heading.
+
+
+## Current implementation status (source audit)
+
+The following limits are enforced or documented by the current generator:
+
+- `fs.type` accepts only `ramfs`; `ext2` and `fat32` are not implemented and are rejected.
+- Device IDs and source IDs must be safe, unique path components where applicable.
+- Device backends are validated against `native`, `linux_adapter`, and `windows_adapter`.
+- The LLVM lane is a standalone hosted demonstration, not a compiler backend for generated LOWL modules.
+- Hosted generation and LOWL compilation were verified for `minimal`, `desktop`, `server`, `gaming`, `robot`, and `industrial` using LOWL compiler optimization level O0.
+- The available environment did not include NASM or QEMU; no bare-metal link or boot success is claimed.
+- The `long64` build path still needs a coherent object/link strategy for architecture glue. The current flat-binary assembly path cannot simply absorb a separately assembled ELF object.
+
+Run generator unit tests with `python3 -m unittest discover -s tests -v`.
+
+
+## Bare-metal build integration status
+
+For `target.boot: long64`, LOWL's `-f flat` output already contains the BIOS boot sector and long-mode transition. Full bring-up builds also need the architecture glue. The generator now resolves the glue symbols against the compiled LOWL assembly, combines the glue into `kernel.flat.asm`, and assembles that single source as a flat binary. It does not attempt to link a separate ELF object into a flat binary. Minimal bring-up continues to assemble `kernel.asm` directly.
+
+Run `python3 -m unittest discover -s tests -v` for generator regression tests. `tests/verify_profiles.py --lowlc /path/to/lowlc.py --opt 0` checks all six built-in profiles through the hosted LOWL compilation lane. The current environment used for this update did not have NASM or QEMU, so a real bootable image has not yet been verified.
