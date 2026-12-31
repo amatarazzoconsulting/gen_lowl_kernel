@@ -394,7 +394,13 @@ class Emitter:
             for n,p in [("pci","bus/pci"),("virtio","bus/virtio"),("drvload","drivers/drvblob"),
                         ("smp","arch/smp"),("kms","display/kms")]:
                 self.modules.append((n,L.render(p,tok)))
-        if d["kernel"]["posix"]: self.modules.append(("posix",L.render("personality/posix",tok)))
+        if d["kernel"]["posix"]:
+            self.modules.append(("posix",L.render("personality/posix",tok)))
+        elif full:
+            # The architecture syscall entry remains present in full bare-metal
+            # builds.  Provide a defined ENOSYS-compatible dispatcher when the
+            # optional POSIX personality is disabled.
+            self.modules.append(("syscall_stub", "fn posix_syscall(num: u64, a1: u64, a2: u64, a3: u64) -> i64:\n    return -38\n"))
         for n,p in [("display","display/fb"),("net","net/net"),("secboot","security/secboot"),
                     ("sandbox","security/sandbox"),("supervisor","service/supervisor")]:
             self.modules.append((n,L.render(p,tok)))
@@ -600,19 +606,38 @@ def glob_index(libs):
             "symbols":{e["symbol"]:{"library":l["name"],**e} for l in libs for e in l["exports"]}}
 FUNC_SYMS={"isr_dispatch","posix_syscall","schedule"}
 def resolve_glue_symbols(txt,kasm,extra=()):
+    # NASM comments may document placeholder syntax; they are not references.
+    active="\n".join(line for line in txt.splitlines() if not line.lstrip().startswith(";"))
     labels=set(re.findall(r"^([A-Za-z_][\w]*):",kasm,re.M))
     mapping={}; externs=[]
-    for sym in set(re.findall(r"@@(\w+)@@",txt)):
+    for sym in set(re.findall(r"@@(\w+)@@",active)):
         if sym in labels: mapping[sym]=sym
         elif sym in FUNC_SYMS and f"fn_{sym}" in labels: mapping[sym]=f"fn_{sym}"
         elif sym=="linux_fill": mapping[sym]="lowl_linux_fill_shim"; continue
         else: raise GenLowlError(f"glue symbol '{sym}' not in kernel.asm")
         externs.append(mapping[sym])
-    for s,l in mapping.items(): txt=txt.replace(f"@@{s}@@",l)
-    lines=[l for l in txt.splitlines() if not l.strip().startswith("extern ")]
+    for s,l in mapping.items(): active=active.replace(f"@@{s}@@",l)
+    lines=[l for l in active.splitlines() if not l.strip().startswith("extern ")]
     hdr=["extern "+", ".join(sorted(set(externs)))]
     if extra: hdr.append("extern "+", ".join(extra))
     return "\n".join(hdr+lines)+"\n"
+
+def combine_flat_assembly(kernel_asm, glue_asm):
+    """Combine resolved architecture glue with LOWL's self-booting flat image.
+
+    NASM's flat-binary output cannot link a separately assembled ELF object.
+    The LOWL long64 format already contains the BIOS stage-1 and long-mode
+    transition, so architecture glue must be assembled in the same translation
+    unit.  Symbol declarations are removed because all symbols are now local
+    to this one NASM input.
+    """
+    cleaned=[]
+    for line in glue_asm.splitlines():
+        directive=line.strip().lower()
+        if directive.startswith("extern ") or directive.startswith("global "):
+            continue
+        cleaned.append(line)
+    return kernel_asm.rstrip()+"\n\n; ---- integrated architecture glue ----\n"+"\n".join(cleaned)+"\n"
 def write_tables(work,tables):
     td=work/"bundle"/"tables"; td.mkdir(parents=True,exist_ok=True)
     for name,rows in tables.items():
@@ -626,10 +651,14 @@ def makefile_text(cfg,boot):
     L=["# gen_lowl Makefile -- boot: "+boot,"PYTHON ?= python3","LOWLC  ?= "+str(d["build"]["lowlc"]),
        "NASM   ?= "+str(d["build"]["nasm"]),"LD     ?= "+str(d["build"]["ld"]),"CC     ?= "+str(d["build"]["cc"]),f"OPT    ?= {opt}","",
        "all: image","","kernel.asm: kernel.lowl",f"\t$(PYTHON) $(LOWLC) kernel.lowl -o kernel.asm -O $(OPT) --backend {backend} -f {fmt}",""]
-    if boot=="long64": L+=["image: kernel.asm","\t$(NASM) -f bin kernel.asm -o bundle/kernel.img","","run: image",f"\tqemu-system-x86_64 -drive format=raw,file=bundle/kernel.img -serial stdio -m {mem}",""]
+    if boot=="long64":
+        source="kernel.flat.asm" if d["kernel"]["bringup"]=="full" else "kernel.asm"
+        L += ["# Run 'gen_lowl.py build' first to generate the LOWL assembly and integrate architecture glue.",
+              f"image: {source}",f"\t$(NASM) -f bin {source} -o bundle/kernel.img","",
+              "run: image",f"\tqemu-system-x86_64 -drive format=raw,file=bundle/kernel.img -serial stdio -m {mem}",""]
     elif boot=="hosted": L+=["image: kernel.asm","\t$(NASM) -f elf64 kernel.asm -o kernel.o","\t$(LD) -o bundle/kernel.hosted kernel.o","","run: image",'\t./bundle/kernel.hosted; echo "failures: $$?"',""]
     else: L+=["image: kernel.asm","\t$(NASM) -f elf64 kernel.asm -o kernel.o","\t$(LD) -m elf_x86_64 -nostdlib -T link.ld -o bundle/kernel.elf kernel.o",""]
-    L+=["clean:","\trm -f kernel.asm kernel.o *.o","\trm -rf bundle/kernel.img bundle/kernel.hosted bundle/kernel.elf",""]
+    L+=["clean:","\trm -f kernel.asm kernel.flat.asm arch_glue.asm kernel.o *.o","\trm -rf bundle/kernel.img bundle/kernel.hosted bundle/kernel.elf",""]
     return "\n".join(L)+"\n"
 
 def emit(cfg,work,fetch=False,loader=None):
@@ -733,10 +762,16 @@ def build(cfg,work,dry=False,no_smoke=False,overrides=None,fetch=False,skip_fact
             if boot in ("long64","multiboot2") and d["kernel"]["bringup"]=="full":
                 g=resolve_glue_symbols(loader.read("glue/arch.asm"),kasm)
                 (work/"arch_glue.asm").write_text(g)
-                run_stage("asm-arch",[nasm,"-f","elf64","arch_glue.asm","-o","arch_glue.o"],work,dry)
-                glue_objs.append("arch_glue.o")
+                if boot=="multiboot2":
+                    run_stage("asm-arch",[nasm,"-f","elf64","arch_glue.asm","-o","arch_glue.o"],work,dry)
+                    glue_objs.append("arch_glue.o")
+                else:
+                    # Flat binaries have no object-link stage: combine glue
+                    # into the same NASM source before assembling the image.
+                    (work/"kernel.flat.asm").write_text(combine_flat_assembly(kasm,g))
         if boot=="long64":
-            run_stage("assemble",[nasm,"-f","bin","kernel.asm","-o","bundle/kernel.img"],work,dry); artifacts=["bundle/kernel.img"]
+            flat_source="kernel.flat.asm" if d["kernel"]["bringup"]=="full" else "kernel.asm"
+            run_stage("assemble",[nasm,"-f","bin",flat_source,"-o","bundle/kernel.img"],work,dry); artifacts=["bundle/kernel.img"]
         elif boot=="hosted":
             run_stage("assemble",[nasm,"-f","elf64","kernel.asm","-o","kernel.o"],work,dry)
             run_stage("link",[ld,"-o","bundle/kernel.hosted","kernel.o"]+glue_objs,work,dry); artifacts=["bundle/kernel.hosted"]
