@@ -1,10 +1,200 @@
 // templates/bus/virtio.lowl.tmpl -- no tokens
-// tier: functional-minimal scaffold; needs QEMU virtio-blk bring-up
+// tier: real split-virtqueue code; QEMU pending. NOTE: device-memory reads go
+// through helper fns (lowlc v2.1 mmio_ptr is not yet volatile).
+static VIRTQ_DESC_F_NEXT: u64=1
+static VIRTQ_DESC_F_WRITE: u64=2
 static virtio_base: u64=0
-fn virtio_blk_init(mmio: u64): virtio_base=mmio
-fn virtio_blk_read(lba: u64, buf: ptr<u8>, n: u64) -> i64:
-    if virtio_base==0: return -19
-    return -38
-fn virtio_blk_write(lba: u64, buf: ptr<u8>, n: u64) -> i64:
-    if virtio_base==0: return -19
-    return -38
+static virtio_net_base: u64=0
+struct VirtQ:
+    desc: u64
+    avail: u64
+    used: u64
+    num: u64
+    free_head: u64
+    last_used: u64
+static vq_blk: VirtQ
+static vq_nrx: VirtQ
+static vq_ntx: VirtQ
+static virtio_blk_ready: u64=0
+static virtio_net_ready: u64=0
+static virtio_net_mac: u64=0
+static virtio_blk_capacity: u64=0
+static virtio_hdr: u64=0
+fn vq_init(q: ptr<VirtQ>, base: u64, qidx: u64, num: u64):
+    let sel=(base+0x30) as mmio_ptr<u32>
+    let qn=(base+0x38) as mmio_ptr<u32>
+    let qa=(base+0x3C) as mmio_ptr<u32>
+    let qp=(base+0x40) as mmio_ptr<u32>
+    sel[0]=qidx as u32
+    let max=qn[0] as u64
+    if num>max: num=max
+    qa[0]=4096
+    let bytes=num*16+6+2*num+((num*8+6+4095)/4096)*4096+4096
+    let mem=dma_alloc_pages((bytes+4095)/4096)
+    if mem==0: panic("virtq: no memory")
+    q.desc=mem; q.avail=mem+num*16; q.used=(q.avail+6+2*num+4095)&~4095
+    q.num=num; q.free_head=0; q.last_used=0
+    for i in 0..num-1:
+        let fw=(mem+i*16+12) as ptr<u16>
+        fw[0]=VIRTQ_DESC_F_NEXT as u16
+        fw[1]=(i+1) as u16
+    qp[0]=(mem/4096) as u32
+fn vq_put(q: ptr<VirtQ>, addr: u64, len: u64, flags: u64) -> u64:
+    let head=q.free_head
+    let d=(q.desc+head*16) as ptr<u64>
+    d[0]=addr
+    let ln=(q.desc+head*16+8) as ptr<u32>
+    ln[0]=len as u32
+    let fw=(q.desc+head*16+12) as ptr<u16>
+    q.free_head=fw[1] as u64
+    fw[0]=(flags|VIRTQ_DESC_F_NEXT) as u16
+    return head
+fn vq_chain(q: ptr<VirtQ>, head: u64, prev: u64):
+    let nx=(q.desc+prev*16+14) as ptr<u16>
+    nx[0]=head as u16
+fn vq_term(q: ptr<VirtQ>, d: u64):
+    let fw=(q.desc+d*16+12) as ptr<u16>
+    fw[0]=fw[0]&0xFFFE
+fn vq_kick(base: u64, q: ptr<VirtQ>, qidx: u64, head: u64):
+    let av=q.avail as ptr<u16>
+    let idx=av[1] as u64
+    let ring=(q.avail+4+(idx%q.num)*2) as ptr<u16>
+    ring[0]=head as u16
+    av[1]=(idx+1) as u16
+    let notify=(base+0x50) as mmio_ptr<u32>
+    notify[0]=qidx as u32
+fn vq_poll(q: ptr<VirtQ>) -> u64:
+    let u=q.used as ptr<u16>
+    if (u[1] as u64)==q.last_used: return 0xFFFFFFFFFFFFFFFF
+    let slot=(q.used+4+(q.last_used%q.num)*8) as ptr<u32>
+    let head=slot[0] as u64
+    q.last_used=q.last_used+1
+    let mut tail=head
+    let mut guard: u64=0
+    while guard<q.num:
+        let fw=(q.desc+tail*16+12) as ptr<u16>
+        if (fw[0]&VIRTQ_DESC_F_NEXT)==0: break
+        tail=fw[1] as u64
+        guard=guard+1
+    let tl=(q.desc+tail*16+14) as ptr<u16>
+    tl[0]=q.free_head as u16
+    q.free_head=head
+    return head
+fn virtio_mmio_setup(base: u64) -> u64:
+    pcie_map(base)
+    let magic=base as mmio_ptr<u32>
+    if magic[0]!=0x74726976: return 0
+    let st=(base+0x70) as mmio_ptr<u32>
+    st[0]=0
+    st[0]=1
+    st[0]=3
+    let hf=(base+0x14) as mmio_ptr<u32>
+    let df=(base+0x20) as mmio_ptr<u32>
+    df[0]=hf[0]&0xCFFFFFFF
+    st[0]=11
+    return 1
+fn virtio_blk_init(mmio: u64):
+    if virtio_mmio_setup(mmio)==0:
+        kprint("[virtio] no device at "); kprint_hex(mmio); kprint("\n")
+        return
+    virtio_base=mmio
+    vq_init(&vq_blk,mmio,0,64)
+    virtio_hdr=dma_alloc_pages(1)
+    let cfg=(mmio+0x100) as mmio_ptr<u64>
+    virtio_blk_capacity=cfg[0]
+    virtio_blk_ready=1
+    let mut ok=block_register(3,70,virtio_blk_capacity,512,0)
+    devfs_add_block("vda",70)
+    kprint("[virtio-blk] sectors="); kprint_dec(virtio_blk_capacity); kprint("\n")
+fn virtio_blk_io(write: u64, lba: u64, buf: u64, n: u64) -> i64:
+    if virtio_blk_ready==0: return -19
+    let hdr=virtio_hdr
+    if hdr==0: return -12
+    let h=hdr as ptr<u32>
+    h[0]=0; h[1]=0
+    if write==1: h[0]=1
+    let sec=(hdr+8) as ptr<u64>
+    sec[0]=lba
+    let mut df: u64=0
+    if write==0: df=VIRTQ_DESC_F_WRITE
+    let d0=vq_put(&vq_blk,hdr,16,0)
+    let d1=vq_put(&vq_blk,buf,n*512,df)
+    let d2=vq_put(&vq_blk,hdr+16,1,VIRTQ_DESC_F_WRITE)
+    vq_chain(&vq_blk,d1,d0)
+    vq_chain(&vq_blk,d2,d1)
+    vq_term(&vq_blk,d2)
+    vq_kick(virtio_base,&vq_blk,0,d0)
+    let mut guard: u64=0
+    while vq_poll(&vq_blk)==0xFFFFFFFFFFFFFFFF:
+        guard=guard+1
+        if guard>50000000: return -110
+        asm("pause")
+    let st=(hdr+16) as ptr<u8>
+    if st[0]!=0: return -5
+    return n as i64
+fn virtio_net_init(mmio: u64):
+    if virtio_mmio_setup(mmio)==0: return
+    virtio_net_base=mmio
+    vq_init(&vq_nrx,mmio,0,64)
+    vq_init(&vq_ntx,mmio,1,64)
+    let cfg=(mmio+0x100) as mmio_ptr<u8>
+    let mut mac: u64=0
+    for i in 0..6: mac=mac|((cfg[i] as u64)<<(i*8))
+    virtio_net_mac=mac
+    virtio_net_ready=1
+    for i in 0..16:
+        let b=dma_alloc_pages(1)
+        if b==0: break
+        let d=vq_put(&vq_nrx,b,1538,VIRTQ_DESC_F_WRITE)
+        vq_term(&vq_nrx,d)
+        let av=vq_nrx.avail as ptr<u16>
+        let idx=av[1] as u64
+        let ring=(vq_nrx.avail+4+(idx%vq_nrx.num)*2) as ptr<u16>
+        ring[0]=d as u16
+        av[1]=(idx+1) as u16
+    let notify=(mmio+0x50) as mmio_ptr<u32>
+    notify[0]=0
+    let mut ni=netif_register(1,mac,0)
+    kprint("[virtio-net] mac="); kprint_hex(mac); kprint("\n")
+fn virtio_net_send(buf: ptr<u8>, len: u64) -> i64:
+    if virtio_net_ready==0: return -19
+    let hdr=dma_alloc_pages(1)
+    if hdr==0: return -12
+    memset(hdr as ptr<u8>,0,12)
+    memcpy((hdr+12) as ptr<u8>,buf,len)
+    let d=vq_put(&vq_ntx,hdr,12+len,0)
+    vq_term(&vq_ntx,d)
+    vq_kick(virtio_net_base,&vq_ntx,1,d)
+    let mut guard: u64=0
+    while vq_poll(&vq_ntx)==0xFFFFFFFFFFFFFFFF:
+        guard=guard+1
+        if guard>10000000: return -110
+        asm("pause")
+    mm_free_page(hdr)
+    return len as i64
+fn virtio_net_poll():
+    if virtio_net_ready==0: return
+    let mut guard: u64=0
+    while guard<16:
+        let head=vq_poll(&vq_nrx)
+        if head==0xFFFFFFFFFFFFFFFF: return
+        let d=(vq_nrx.desc+head*16) as ptr<u64>
+        let b=d[0]
+        let ln=(vq_nrx.desc+head*16+8) as ptr<u32>
+        let flen=(ln[0] as u64)-12
+        if flen>0 and flen<1526: net_rx_frame((b+12) as ptr<u8>,flen,0)
+        let dd=vq_put(&vq_nrx,b,1538,VIRTQ_DESC_F_WRITE)
+        vq_term(&vq_nrx,dd)
+        let av=vq_nrx.avail as ptr<u16>
+        let idx=av[1] as u64
+        let ring=(vq_nrx.avail+4+(idx%vq_nrx.num)*2) as ptr<u16>
+        ring[0]=dd as u16
+        av[1]=(idx+1) as u16
+        guard=guard+1
+    let notify=(virtio_net_base+0x50) as mmio_ptr<u32>
+    notify[0]=0
+fn virtio_irq(priv: u64):
+    if virtio_base!=0:
+        let isr=(virtio_base+0x60) as mmio_ptr<u32>
+        let mut ack=isr[0]
+    virtio_net_poll()
