@@ -1,0 +1,81 @@
+// templates/bus/acpi.lowl.tmpl -- no tokens
+static acpi_rsdp: u64=0
+static acpi_xsdt: u64=0
+static acpi_mcfg_base: u64=0
+static acpi_mcfg_bus_start: u64=0
+static acpi_mcfg_bus_end: u64=0
+static acpi_lapic_base: u64=0xFEE00000
+static acpi_ioapic_base: u64=0xFEC00000
+static acpi_ioapic_gsi: u64=0
+static acpi_cpu_count: u64=1
+static acpi_ready: u64=0
+fn acpi_sum(addr: u64, len: u64) -> u64:
+    let p=addr as ptr<u8>
+    let mut s: u64=0
+    for i in 0..len: s=s+(p[i] as u64)
+    return s&0xFF
+fn acpi_find(sig: u32) -> u64:
+    if acpi_xsdt==0: return 0
+    let h=acpi_xsdt as ptr<u32>
+    let len=h[1] as u64
+    let mut off: u64=36
+    while off+8<=len:
+        let e=(acpi_xsdt+off) as ptr<u64>
+        let t=e[0]
+        let th=t as ptr<u32>
+        if th[0]==sig: return t
+        off=off+8
+    return 0
+fn acpi_init():
+    let mut a: u64=0xE0000
+    while a<0x100000:
+        let q=a as ptr<u64>
+        if q[0]==0x2052545020445352:
+            if acpi_sum(a,20)==0:
+                acpi_rsdp=a
+                break
+        a=a+16
+    if acpi_rsdp==0:
+        kprint("[acpi] no RSDP; legacy fallback\n")
+        return
+    let r=acpi_rsdp as ptr<u8>
+    let rev=r[15] as u64
+    if rev>=2:
+        let rl=(acpi_rsdp+20) as ptr<u32>
+        if acpi_sum(acpi_rsdp,rl[0] as u64)!=0: return
+        let x=(acpi_rsdp+24) as ptr<u64>
+        acpi_xsdt=x[0]
+    if acpi_xsdt==0: return
+    let mcfg=acpi_find(0x4746434D)
+    if mcfg!=0:
+        let m=(mcfg+44) as ptr<u64>
+        acpi_mcfg_base=m[0]
+        let bs=(mcfg+54) as ptr<u8>
+        acpi_mcfg_bus_start=bs[0] as u64
+        acpi_mcfg_bus_end=bs[1] as u64
+    let madt=acpi_find(0x43495041)
+    if madt!=0:
+        let mb=(madt+36) as ptr<u32>
+        acpi_lapic_base=mb[0] as u64
+        let mh=madt as ptr<u32>
+        let mlen=mh[1] as u64
+        let mut off: u64=44
+        let mut cpus: u64=0
+        while off+2<=mlen:
+            let e=(madt+off) as ptr<u8>
+            let ty=e[0] as u64
+            let el=e[1] as u64
+            if el==0: break
+            if ty==0:
+                let fl=(madt+off+4) as ptr<u32>
+                if (fl[0]&1)!=0: cpus=cpus+1
+            if ty==1:
+                let ia=(madt+off+4) as ptr<u32>
+                acpi_ioapic_base=ia[0] as u64
+                let gb=(madt+off+8) as ptr<u32>
+                acpi_ioapic_gsi=gb[0] as u64
+            off=off+el
+        if cpus>0: acpi_cpu_count=cpus
+    acpi_ready=1
+    kprint("[acpi] cpus="); kprint_dec(acpi_cpu_count)
+    kprint(" ecam="); kprint_hex(acpi_mcfg_base); kprint("\n")
