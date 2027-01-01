@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 """
-gen_lowl.py v0.5.0 -- NEBULA OS kernel factory (LOWL / Intel x86-64).
-Schema: genlowl/v1. Compiler: lowlc.py. Companion to gen_kernel / cppux /
+gen_lowl.py v0.6.0 -- NEBULA OS kernel factory (LOWL / Intel x86-64).
+Schema: genlowl/v1. Compiler: lowlc.py. Companion to gen_kernel / gen_desktop /
 gen_container / genetic_cipher(gcgen) / gen_webserver.
 
-v0.5.0 CHANGE: templates are no longer embedded Python strings. They live in
-an external `templates/` directory and are loaded by TemplateLoader. This
-makes LOWL source reviewable/diffable independently of Python and lets lowlc
-changes ship without editing gen_lowl.py.
+v0.6.0 CHANGE: long64 and Multiboot2 boot/link contracts, configuration-driven
+module selection, build matrix, and reproducible artifact/boot-test reports.
+Templates remain external and are loaded by TemplateLoader.
 
 Integrated pipeline:
   sources -> emit LOWL+glue -> lowlc -> nasm -> (ld/cc/llc) -> smoke
@@ -28,7 +27,7 @@ try:
 except ImportError:
     sys.exit("gen_lowl: pip install pyyaml")
 
-SCHEMA="genlowl/v1"; TOOL_VERSION="0.5.0"
+SCHEMA="genlowl/v1"; TOOL_VERSION="0.6.0"
 CAPS=["fs.read","fs.write","fs.exec","net.client","net.server","dev.io","fb.map",
       "input.read","proc.spawn","proc.manage","sys.admin","crypto.use","data.query",
       "ai.telemetry","ipc.send","ipc.recv","mem.map","drv.load","vm.exec"]
@@ -109,9 +108,9 @@ def cap_mask(ns):
 
 PROFILES={
  "minimal":{"desc":"Smallest bootable kernel.","kernel":{"scheduler":"priority_rr","tick_hz":100,"posix":False,"bringup":"minimal","implementation":"lowl"},"execution":{"mode":"aot"},"display":{"server":"headless"},"security":{"dormancy":{"idle_seconds":0}}},
- "desktop":{"desc":"cppux desktop, POSIX, hybrid exec.","kernel":{"scheduler":"priority_rr","tick_hz":1000,"posix":True,"bringup":"full","preempt":True,"implementation":"hybrid"},"execution":{"mode":"hybrid","default_runtime":"native"},"display":{"server":"cppux"},"security":{"quotas":{"default":{"cpu_pct":50,"mem_mb":512,"disk_mb":8192}}},"services":[{"name":"cppux","tier":2,"caps":["fb.map","input.read","proc.spawn"],"exec":"aot"},{"name":"gencontainer","tier":2,"caps":["fs.read","fs.write","data.query"],"exec":"hybrid","runtime":"llvm"}]},
+ "desktop":{"desc":"ui desktop, POSIX, hybrid exec.","kernel":{"scheduler":"priority_rr","tick_hz":1000,"posix":True,"bringup":"full","preempt":True,"implementation":"hybrid"},"execution":{"mode":"hybrid","default_runtime":"native"},"display":{"server":"ui"},"security":{"quotas":{"default":{"cpu_pct":50,"mem_mb":512,"disk_mb":8192}}},"services":[{"name":"ui","tier":2,"caps":["fb.map","input.read","proc.spawn"],"exec":"aot"},{"name":"gencontainer","tier":2,"caps":["fs.read","fs.write","data.query"],"exec":"hybrid","runtime":"llvm"}]},
  "server":{"desc":"Headless service host, VM-friendly.","kernel":{"scheduler":"priority_rr","tick_hz":1000,"posix":True,"bringup":"full","preempt":True,"implementation":"hybrid"},"execution":{"mode":"hybrid","default_runtime":"llvm"},"display":{"server":"headless"},"security":{"dormancy":{"idle_seconds":120,"action":"freeze"},"quotas":{"default":{"cpu_pct":25,"mem_mb":256,"disk_mb":4096}}},"services":[{"name":"gencontainer","tier":2,"caps":["fs.read","fs.write","data.query","net.server"],"exec":"vm","runtime":"llvm"},{"name":"gen_webserver","tier":2,"caps":["net.server","fs.read","data.query"],"exec":"vm","runtime":"jvm"}]},
- "gaming":{"desc":"Low-latency AOT, AVX, GPU.","kernel":{"scheduler":"priority_rr","tick_hz":2000,"posix":True,"bringup":"full","preempt":True,"implementation":"lowl"},"execution":{"mode":"aot"},"target":{"simd":"avx"},"display":{"server":"cppux"},"security":{"quotas":{"default":{"cpu_pct":80,"mem_mb":4096,"disk_mb":65536}}},"services":[{"name":"cppux","tier":2,"caps":["fb.map","input.read","proc.spawn","dev.io"],"exec":"aot"}]},
+ "gaming":{"desc":"Low-latency AOT, AVX, GPU.","kernel":{"scheduler":"priority_rr","tick_hz":2000,"posix":True,"bringup":"full","preempt":True,"implementation":"lowl"},"execution":{"mode":"aot"},"target":{"simd":"avx"},"display":{"server":"ui"},"security":{"quotas":{"default":{"cpu_pct":80,"mem_mb":4096,"disk_mb":65536}}},"services":[{"name":"ui","tier":2,"caps":["fb.map","input.read","proc.spawn","dev.io"],"exec":"aot"}]},
  "robot":{"desc":"EDF RT, watchdog, telemetry.","kernel":{"scheduler":"edf","tick_hz":1000,"posix":True,"watchdog_ms":500,"bringup":"full","preempt":True,"implementation":"lowl"},"execution":{"mode":"aot"},"display":{"server":"headless"},"security":{"dormancy":{"idle_seconds":30,"action":"throttle"}},"services":[{"name":"motion_ctrl","tier":1,"caps":["dev.io"],"priority":250,"deadline_ms":5,"exec":"aot"},{"name":"ai_telemetry","tier":2,"caps":["net.client","ai.telemetry","crypto.use"],"exec":"hybrid","runtime":"llvm"},{"name":"speech","tier":2,"caps":["dev.io","net.client","ai.telemetry"],"exec":"vm","runtime":"llvm"}]},
  "industrial":{"desc":"RT machinery, immutable /system.","kernel":{"scheduler":"edf","tick_hz":1000,"posix":True,"watchdog_ms":250,"bringup":"full","preempt":True,"implementation":"lowl"},"execution":{"mode":"aot"},"display":{"server":"headless"},"security":{"dormancy":{"idle_seconds":60,"action":"revoke"},"directories":[{"path":"/system","mask":"rx","immutable":True},{"path":"/data","mask":"rw","quota_mb":16384}]},"services":[{"name":"plc_bridge","tier":1,"caps":["dev.io"],"priority":255,"deadline_ms":2,"exec":"aot"},{"name":"gencontainer","tier":2,"caps":["fs.read","fs.write","data.query"],"exec":"aot"},{"name":"ai_telemetry","tier":2,"caps":["net.client","ai.telemetry","crypto.use"],"exec":"hybrid","runtime":"llvm"}]},
 }
@@ -178,6 +177,7 @@ class Config:
         if t["arch"]!="x86_64": self._err("only x86_64 supported")
         if t["boot"] not in ("long64","hosted","multiboot2"): self._err("boot: long64|hosted|multiboot2")
         if t["simd"] not in ("sse","avx","avx512"): self._err("simd: sse|avx|avx512")
+        if not (1 <= to_int(t.get("smp",1)) <= 64): self._err("target.smp must be 1..64")
         mem=to_int(t["memory_mb"])
         if not(2<=mem<=1024) or mem%2: self._err("memory_mb even 2..1024")
         if to_int(t["stack"])%16: self._err("stack 16-byte aligned")
@@ -204,7 +204,16 @@ class Config:
             backend=dv.get("backend", "native" if d["drivers"]["model"]=="hybrid" else d["drivers"]["model"])
             if backend not in ("native","linux_adapter","windows_adapter"):
                 self._err(f"devices[{i}].backend invalid: {backend}")
-        if d["display"]["server"] not in ("cppux","wayland","x11","headless"): self._err("display.server invalid")
+            transport=dv.get("transport", "none")
+            if transport not in ("none", "pci", "virtio"):
+                self._err(f"devices[{i}].transport invalid: {transport}")
+            if transport=="virtio" and dv.get("class") not in ("block","net","gpu","input"):
+                self._err(f"devices[{i}].transport virtio requires block/net/gpu/input class")
+            if dv.get("class") in ("block","net","gpu","input") and backend=="native":
+                self._warn(f"device '{ident}' selects its subsystem module but currently binds StubDriver; hardware operations are not implemented")
+        if d["display"]["server"] not in ("ui","cppux","wayland","x11","headless"): self._err("display.server invalid")
+        if d["display"]["server"] in ("ui","cppux","wayland","x11"):
+            self._warn(f"display.server={d['display']['server']} selects the kernel framebuffer provider; its user-space display server is not built here")
         if s["encryption"]["suite"] not in SUITES: self._err("encryption.suite invalid")
         if s["dormancy"]["action"] not in ("freeze","throttle","revoke"): self._err("dormancy.action invalid")
         if not(1<=to_int(s["quotas"]["default"]["cpu_pct"])<=100): self._err("cpu_pct 1..100")
@@ -213,6 +222,8 @@ class Config:
         if d["fs"]["type"] != "ramfs":
             self._err("fs.type: only ramfs is implemented; ext2 and fat32 are not yet supported")
         if d["net"]["tls"] not in ("genetic_cipher","none"): self._err("net.tls invalid")
+        if d["net"]["enabled"]:
+            self._warn("network module is a bring-up scaffold; socket send and TLS operations currently return ENOSYS")
         seen=set()
         for i,sv in enumerate(d["services"]):
             n=sv.get("name")
@@ -245,7 +256,7 @@ class Config:
     def services_resolved(self):
         out={s["name"]:dict(s) for s in PROFILES[self.profile].get("services",[])}
         disp=self.data["display"]["server"]
-        auto={"cppux":["fb.map","input.read","proc.spawn"],"wayland":["fb.map","input.read","dev.io","proc.spawn"],"x11":["fb.map","input.read","dev.io","proc.spawn"]}
+        auto={"ui":["fb.map","input.read","proc.spawn"],"cppux":["fb.map","input.read","proc.spawn"],"wayland":["fb.map","input.read","dev.io","proc.spawn"],"x11":["fb.map","input.read","dev.io","proc.spawn"]}
         if disp in auto and disp not in out: out[disp]={"name":disp,"tier":2,"caps":auto[disp],"exec":"aot"}
         for s in self.data["services"]: out[s["name"]]=deep_merge(out.get(s["name"],{}),s)
         dr=self.data["execution"]["default_runtime"]; em=self.data["execution"]["mode"]
@@ -282,10 +293,11 @@ def dir_mask(m): return (4 if "r" in m else 0)|(2 if "w" in m else 0)|(1 if "x" 
 class Emitter:
     def __init__(self,cfg,loader):
         self.cfg=cfg; self.loader=loader; self.d=cfg.data; self.modules=[]; self.tables={}
-        self.notes=["Bare-metal subsystems need QEMU bring-up; hosted lane validates logic.",
-                    "MSIL/JVM lanes are scaffolds needing the runtime host; LLVM lane is real IR.",
-                    "TCP/TLS/NVMe/SMP/KMS are functional-minimal or scaffold.",
-                    "Templates loaded from external directory: "+str(loader.root)]
+        self.notes=["Bare-metal subsystems need NASM/linker/QEMU bring-up; hosted lane validates logic.",
+                    "Only RAMFS is currently implemented as a filesystem selection.",
+                    "Non-serial native device bindings, TCP/TLS, VirtIO data I/O, SMP startup, and KMS remain bring-up scaffolds.",
+                    "LLVM/MSIL/JVM lanes are demonstration or runtime scaffolds, not kernel backends.",
+                    "Templates loaded from external directory."]
     def tok(self):
         d=self.d; t,k,s=d["target"],d["kernel"],d["security"]
         mem,hz=to_int(t["memory_mb"]),to_int(k["tick_hz"])
@@ -359,11 +371,21 @@ class Emitter:
             di.append(f"    let mut reg{n}=register_driver({n+1},&drv{n})")
         tok["DRIVERS_INIT"]="\n".join(di) if di else "    // no devices"
         full=d["kernel"]["bringup"]=="full" and d["target"]["boot"]!="hosted"
+        classes={dv.get("class") for dv in devs}
+        transports={dv.get("transport","none") for dv in devs}
+        net_on=bool(d["net"]["enabled"] or "net" in classes or any(c.startswith("net.") for sv in svcs for c in sv.get("caps",[])))
+        display_on=d["display"]["server"]!="headless"
+        gpu_on="gpu" in classes
+        smp_count=to_int(d["target"].get("smp",1))
         init_calls=["    vfs_init()"]
         if d["kernel"]["paging"]: init_calls.append("    paging_init()")
-        if full: init_calls+=["    pci_enumerate()","    apic_init()","    smp_boot_aps()","    kms_init()"]
-        if d["net"]["enabled"]: init_calls.append("    net_init()")
+        if full and (devs or "pci" in transports): init_calls.append("    pci_enumerate()")
+        if full: init_calls.append("    apic_init()")
+        if full and smp_count>1: init_calls.append("    smp_boot_aps()")
+        if gpu_on and display_on: init_calls.append("    kms_init()")
+        if net_on: init_calls.append("    net_init()")
         tok["INIT_CALLS"]="\n".join(init_calls)
+        tok["DISPLAY_INIT"]="    fb_init()" if display_on else "    // headless display: serial/console only"
         tok["ARCH_INIT"]="    arch_init()" if full else "    // arch bring-up minimal"
         act=d["security"]["dormancy"]["action"]
         if to_int(d["security"]["dormancy"]["idle_seconds"])==0: check="    // dormancy off"
@@ -386,14 +408,24 @@ class Emitter:
         core=[("runtime","core/runtime"),("console","core/console"),
               ("procdefs","sched/defs"),("security","security/policy"),
               ("mm","mm/bitmap"),("sched","sched/code"),("drivers","drivers/plane"),
-              ("vfs","fs/ramfs"),("block","fs/block"),("runtime_host","runtime/host")]
+              ("vfs","fs/ramfs"),("runtime_host","runtime/host")]
         self.modules=[(n,L.render(p,tok)) for n,p in core]
         self.modules.append(("sched_choice",L.render(self._sched_template(),tok)))
+        if any(dv.get("class")=="block" for dv in devs):
+            self.modules.append(("block",L.render("fs/block",tok)))
         if d["kernel"]["paging"]: self.modules.append(("paging",L.render("mm/paging",tok)))
+        if full or "input" in classes:
+            self.modules.append(("input",L.render("input/input",tok)))
+        if full and devs:
+            self.modules.append(("pci",L.render("bus/pci",tok)))
+        if any(dv.get("transport")=="virtio" for dv in devs):
+            self.modules.append(("virtio",L.render("bus/virtio",tok)))
+        if full and any(dv.get("backend") in ("linux_adapter","windows_adapter") for dv in devs):
+            self.modules.append(("drvload",L.render("drivers/drvblob",tok)))
         if full:
-            for n,p in [("pci","bus/pci"),("virtio","bus/virtio"),("drvload","drivers/drvblob"),
-                        ("smp","arch/smp"),("kms","display/kms")]:
-                self.modules.append((n,L.render(p,tok)))
+            self.modules.append(("smp",L.render("arch/smp",tok)))
+        if gpu_on and display_on:
+            self.modules.append(("kms",L.render("display/kms",tok)))
         if d["kernel"]["posix"]:
             self.modules.append(("posix",L.render("personality/posix",tok)))
         elif full:
@@ -401,7 +433,12 @@ class Emitter:
             # builds.  Provide a defined ENOSYS-compatible dispatcher when the
             # optional POSIX personality is disabled.
             self.modules.append(("syscall_stub", "fn posix_syscall(num: u64, a1: u64, a2: u64, a3: u64) -> i64:\n    return -38\n"))
-        for n,p in [("display","display/fb"),("net","net/net"),("secboot","security/secboot"),
+        if display_on:
+            self.modules.append(("display",L.render("display/fb",tok)))
+        if net_on:
+            tok["NET_ENABLED"]=1
+            self.modules.append(("net",L.render("net/net",tok)))
+        for n,p in [("secboot","security/secboot"),
                     ("sandbox","security/sandbox"),("supervisor","service/supervisor")]:
             self.modules.append((n,L.render(p,tok)))
         if to_int(d["kernel"].get("watchdog_ms",0)): 
@@ -409,7 +446,7 @@ class Emitter:
         if full: self.modules.append(("arch",L.render("arch/entry",tok)))
         self.modules.append(("tables","\n".join(tb)+"\n"+tok["RUNTIME_INIT"]+"\n"))
         self.modules.append(("main",L.render("main/kernel_main",tok)))
-        self.tables["devices"]=[{"id":n+1,"name":dv["id"],"class":dv["class"],"backend":dv["backend"]} for n,dv in enumerate(devs)]
+        self.tables["devices"]=[{"id":n+1,"name":dv["id"],"class":dv["class"],"backend":dv["backend"],"transport":dv.get("transport","none")} for n,dv in enumerate(devs)]
         self.tables["services"]=[{"name":sv["name"],"tier":to_int(sv.get("tier",3)),"caps":",".join(sv.get("caps",[])),"exec":sv["exec"],"runtime":sv["runtime"]} for sv in svcs]
         self.tables["directories"]=[{"path":r["path"],"mask":r.get("mask","rx"),"immutable":bool(r.get("immutable"))} for r in dirs]
         self.tables["capabilities"]=[{"name":c,"bit":i,"mask":hex(1<<i)} for i,c in enumerate(CAPS)]
@@ -622,22 +659,35 @@ def resolve_glue_symbols(txt,kasm,extra=()):
     if extra: hdr.append("extern "+", ".join(extra))
     return "\n".join(hdr+lines)+"\n"
 
-def combine_flat_assembly(kernel_asm, glue_asm):
-    """Combine resolved architecture glue with LOWL's self-booting flat image.
-
-    NASM's flat-binary output cannot link a separately assembled ELF object.
-    The LOWL long64 format already contains the BIOS stage-1 and long-mode
-    transition, so architecture glue must be assembled in the same translation
-    unit.  Symbol declarations are removed because all symbols are now local
-    to this one NASM input.
-    """
+def _clean_glue(glue_asm, keep_sections=False):
     cleaned=[]
     for line in glue_asm.splitlines():
         directive=line.strip().lower()
-        if directive.startswith("extern ") or directive.startswith("global "):
+        if directive.startswith(("extern ","global ")):
+            continue
+        if not keep_sections and directive.startswith("section "):
             continue
         cleaned.append(line)
-    return kernel_asm.rstrip()+"\n\n; ---- integrated architecture glue ----\n"+"\n".join(cleaned)+"\n"
+    return "\n".join(cleaned).strip()+"\n"
+
+def combine_flat_assembly(kernel_asm, glue_asm):
+    """Insert 64-bit glue before the BIOS image_end marker.
+
+    LOWL's long64 entry computes IMAGE_SECTORS from image_start..image_end.
+    Appending glue after image_end would produce a file that contains the glue
+    but whose stage-1 loader never reads it. Keep glue inside that measured
+    image range and remove section changes so it remains in the loaded image.
+    """
+    match=re.search(r"(?m)^times .*image_start.*$",kernel_asm)
+    if not match:
+        raise GenLowlError("long64 compiler output has no image padding marker; cannot integrate architecture glue")
+    glue=_clean_glue(glue_asm,keep_sections=False)
+    return kernel_asm[:match.start()]+"; ---- integrated architecture glue (inside image_start..image_end) ----\n"+glue+kernel_asm[match.start():]
+
+def combine_elf64_assembly(kernel_asm, glue_asm):
+    """Combine LOWL ELF64 source and architecture glue in one NASM unit."""
+    return kernel_asm.rstrip()+"\n\n; ---- integrated architecture glue ----\n"+_clean_glue(glue_asm,keep_sections=True)
+
 def write_tables(work,tables):
     td=work/"bundle"/"tables"; td.mkdir(parents=True,exist_ok=True)
     for name,rows in tables.items():
@@ -657,12 +707,18 @@ def makefile_text(cfg,boot):
               f"image: {source}",f"\t$(NASM) -f bin {source} -o bundle/kernel.img","",
               "run: image",f"\tqemu-system-x86_64 -drive format=raw,file=bundle/kernel.img -serial stdio -m {mem}",""]
     elif boot=="hosted": L+=["image: kernel.asm","\t$(NASM) -f elf64 kernel.asm -o kernel.o","\t$(LD) -o bundle/kernel.hosted kernel.o","","run: image",'\t./bundle/kernel.hosted; echo "failures: $$?"',""]
-    else: L+=["image: kernel.asm","\t$(NASM) -f elf64 kernel.asm -o kernel.o","\t$(LD) -m elf_x86_64 -nostdlib -T link.ld -o bundle/kernel.elf kernel.o",""]
+    else: L += ["# Run 'gen_lowl.py build' first to emit the Multiboot2 bootstrap source.",
+                 "image: kernel.multiboot2.asm", "\t$(NASM) -f elf64 kernel.multiboot2.asm -o kernel.o",
+                 "\t$(LD) -m elf_x86_64 -nostdlib -z max-page-size=0x1000 -T link.ld -o bundle/kernel.elf kernel.o", "",
+                 "iso: image", "\tmkdir -p iso_root/boot/grub", "\tcp bundle/kernel.elf iso_root/boot/kernel.elf",
+                 "\tcp grub.cfg iso_root/boot/grub/grub.cfg", "\tgrub-mkrescue -o bundle/kernel.iso iso_root", "",
+                 "run: iso", "\tqemu-system-x86_64 -cdrom bundle/kernel.iso -serial stdio -display none -no-reboot", ""]
     L+=["clean:","\trm -f kernel.asm kernel.flat.asm arch_glue.asm kernel.o *.o","\trm -rf bundle/kernel.img bundle/kernel.hosted bundle/kernel.elf",""]
     return "\n".join(L)+"\n"
 
 def emit(cfg,work,fetch=False,loader=None):
     loader=loader or TemplateLoader()
+    d=cfg.data
     work.mkdir(parents=True,exist_ok=True)
     for sub in ("src","lib","bundle","logs","lanes"): (work/sub).mkdir(exist_ok=True)
     (work/"bundle"/"tables").mkdir(parents=True,exist_ok=True)
@@ -695,11 +751,16 @@ def emit(cfg,work,fetch=False,loader=None):
     (work/"bundle"/"definition.yaml").write_text(yaml.safe_dump(cfg.data,sort_keys=False))
     lanes=emit_runtime_lanes(cfg,work)
     sources=resolve_sources(cfg,work,fetch=fetch)
-    manifest={"schema":"genlowl.bundle/v1","tool":f"gen_lowl {TOOL_VERSION}","generated":datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    epoch=os.environ.get("SOURCE_DATE_EPOCH")
+    generated=(datetime.fromtimestamp(int(epoch),timezone.utc).isoformat(timespec="seconds") if epoch else datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    manifest={"schema":"genlowl.bundle/v1","tool":f"gen_lowl {TOOL_VERSION}","generated":generated,
      "name":cfg.name,"version":cfg.data["version"],"profile":cfg.profile,"boot":cfg.data["target"]["boot"],
      "implementation":cfg.data["kernel"]["implementation"],"execution":cfg.data["execution"]["mode"],"definition":cfg.data,
-     "templates":{"root":str(loader.root),"files":loader.list_all()},
+     "templates":{"root":"templates/","files":loader.list_all()},
      "modules":[{"name":n,"path":f"src/{n}.lowl","sha384":sha384(work/"src"/f"{n}.lowl")} for n,_ in modules],
+     "module_selection":{"filesystem":d["fs"]["type"],"display":d["display"]["server"],
+       "network":bool(d["net"]["enabled"] or any(x.get("class")=="net" for x in cfg.devices_resolved()) or any(c.startswith("net.") for sv in cfg.services_resolved() for c in sv.get("caps",[]))),
+       "devices":[{"id":x["id"],"class":x["class"],"transport":x.get("transport","none")} for x in cfg.devices_resolved()]},
      "unit":{"path":"kernel.lowl","sha384":sha384(work/"kernel.lowl")},"libraries":glob_index(libs),
      "runtime_lanes":lanes,"sources":sources,
      "tiers":{f"t{t}":[s["name"] for s in cfg.services_resolved() if to_int(s.get("tier",3))==t] for t in (1,2,3)},
@@ -727,7 +788,100 @@ def run_stage(name,cmd,work,dry,allow_rc=False):
         tail="\n".join((proc.stdout+proc.stderr).splitlines()[-12:])
         raise GenLowlError(f"stage '{name}' failed rc={proc.returncode}:\n{tail}")
     return proc.returncode
-def build(cfg,work,dry=False,no_smoke=False,overrides=None,fetch=False,skip_factories=False,loader=None):
+
+def validate_long64_image(path):
+    data=Path(path).read_bytes()
+    if len(data)<512 or len(data)%512:
+        raise GenLowlError(f"long64 image size must be a positive multiple of 512 bytes (got {len(data)})")
+    if data[510:512]!=b"\x55\xAA":
+        raise GenLowlError("long64 image is missing the BIOS 0xAA55 boot signature")
+    return {"status":"passed","format":"raw-bios-image","size_bytes":len(data),
+            "sector_count":len(data)//512,"boot_signature":"55aa"}
+
+def validate_multiboot2_elf(path):
+    data=Path(path).read_bytes()
+    if len(data)<64 or data[:4]!=b"\x7fELF":
+        raise GenLowlError("Multiboot2 output is not an ELF file")
+    if data[4]!=2 or data[5]!=1:
+        raise GenLowlError("Multiboot2 kernel must be little-endian ELF64")
+    machine=struct.unpack_from("<H",data,18)[0]
+    if machine!=62:
+        raise GenLowlError(f"Multiboot2 kernel ELF machine must be x86-64 (62), got {machine}")
+    entry=struct.unpack_from("<Q",data,24)[0]
+    magic=b"\xd6\x50\x52\xe8"
+    offset=data[:32768].find(magic)
+    if offset<0:
+        raise GenLowlError("Multiboot2 header magic not found within first 32 KiB of ELF")
+    if offset%8:
+        raise GenLowlError("Multiboot2 header is not 8-byte aligned in the file")
+    if offset+24>len(data):
+        raise GenLowlError("truncated Multiboot2 header")
+    hdr_magic,arch,length,checksum=struct.unpack_from("<IIII",data,offset)
+    if hdr_magic!=0xE85250D6 or arch!=0 or length<24 or offset+length>len(data):
+        raise GenLowlError("invalid Multiboot2 header fields")
+    if (hdr_magic+arch+length+checksum)&0xFFFFFFFF:
+        raise GenLowlError("Multiboot2 header checksum is invalid")
+    tag_type,tag_flags,tag_size=struct.unpack_from("<HHI",data,offset+length-8)
+    if (tag_type,tag_flags,tag_size)!=(0,0,8):
+        raise GenLowlError("Multiboot2 header is missing its required end tag")
+    if entry==0:
+        raise GenLowlError("Multiboot2 ELF entry point is zero")
+    return {"status":"passed","format":"multiboot2-elf64","size_bytes":len(data),
+            "header_file_offset":offset,"header_bytes":length,"entry_point":hex(entry),
+            "machine":"x86_64","checksum":"valid"}
+
+def validate_with_grub_file(path):
+    tool=shutil.which("grub-file")
+    if not tool:
+        return {"status":"unavailable","reason":"grub-file is not installed"}
+    proc=subprocess.run([tool,"--is-x86-multiboot2",str(path)],capture_output=True,text=True)
+    if proc.returncode:
+        raise GenLowlError("grub-file rejected the kernel as a Multiboot2 image: "+(proc.stderr or proc.stdout).strip())
+    return {"status":"passed","tool":tool,"check":"--is-x86-multiboot2"}
+
+def tool_version(path,flag):
+    try:
+        p=subprocess.run([str(path),flag],capture_output=True,text=True,timeout=5)
+        return (p.stdout or p.stderr).splitlines()[0] if (p.stdout or p.stderr).splitlines() else "unknown"
+    except Exception as e: return f"unavailable: {e}"
+
+def run_qemu_boot_test(qemu,boot,work,timeout_s,kernel_name):
+    """Run a bounded QEMU boot and require the kernel's serial ready marker."""
+    import time
+    log=work/"logs"/"qemu-serial.log"; log.parent.mkdir(parents=True,exist_ok=True)
+    if boot=="long64":
+        image=work/"bundle"/"kernel.img"
+        cmd=[str(qemu),"-machine","pc","-m","128M","-drive",f"file={image},format=raw,if=ide",
+             "-display","none","-serial",f"file:{log}","-no-reboot","-no-shutdown"]
+    elif boot=="multiboot2":
+        image=work/"bundle"/"kernel.elf"
+        cmd=[str(qemu),"-machine","pc","-m","128M","-kernel",str(image),"-display","none",
+             "-serial",f"file:{log}","-no-reboot","-no-shutdown"]
+    else:
+        return {"status":"not-applicable","reason":"hosted builds do not boot in QEMU","command":[]}
+    started=datetime.now(timezone.utc).isoformat(timespec="seconds")
+    proc=None
+    try:
+        proc=subprocess.Popen(cmd,cwd=work,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        deadline=time.monotonic()+max(1,int(timeout_s)); marker=f"[ok] {kernel_name} up"
+        while time.monotonic()<deadline:
+            if log.exists() and marker in log.read_text(errors="replace"):
+                return {"status":"passed","marker":marker,"started":started,"command":cmd,"serial_log":str(log.relative_to(work))}
+            if proc.poll() is not None: break
+            time.sleep(0.2)
+        serial=log.read_text(errors="replace") if log.exists() else ""
+        return {"status":"failed","reason":"ready marker not observed before timeout or QEMU exited",
+                "returncode":proc.poll(),"started":started,"command":cmd,"serial_log":str(log.relative_to(work)),
+                "serial_tail":"\n".join(serial.splitlines()[-80:])}
+    except OSError as e:
+        return {"status":"unavailable","reason":str(e),"started":started,"command":cmd}
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try: proc.wait(timeout=2)
+            except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+
+def build(cfg,work,dry=False,no_smoke=False,overrides=None,fetch=False,skip_factories=False,loader=None,boot_test=False,qemu="qemu-system-x86_64",boot_timeout=8):
     loader=loader or TemplateLoader()
     manifest=emit(cfg,work,fetch=fetch,loader=loader); d=cfg.data; boot=d["target"]["boot"]; ov=overrides or {}; b=d["build"]
     impl=d["kernel"]["implementation"]
@@ -763,12 +917,15 @@ def build(cfg,work,dry=False,no_smoke=False,overrides=None,fetch=False,skip_fact
                 g=resolve_glue_symbols(loader.read("glue/arch.asm"),kasm)
                 (work/"arch_glue.asm").write_text(g)
                 if boot=="multiboot2":
-                    run_stage("asm-arch",[nasm,"-f","elf64","arch_glue.asm","-o","arch_glue.o"],work,dry)
-                    glue_objs.append("arch_glue.o")
+                    # The Multiboot2 bootstrap and LOWL kernel must share one
+                    # ELF64 object so local LOWL symbols resolve without a
+                    # fragile second-object symbol export contract.
+                    (work/"kernel.multiboot2.asm").write_text(
+                        loader.read("boot/multiboot2_entry.asm")+"\n"+combine_elf64_assembly(kasm,g))
                 else:
-                    # Flat binaries have no object-link stage: combine glue
-                    # into the same NASM source before assembling the image.
                     (work/"kernel.flat.asm").write_text(combine_flat_assembly(kasm,g))
+            elif boot=="multiboot2":
+                (work/"kernel.multiboot2.asm").write_text(loader.read("boot/multiboot2_entry.asm")+"\n"+kasm)
         if boot=="long64":
             flat_source="kernel.flat.asm" if d["kernel"]["bringup"]=="full" else "kernel.asm"
             run_stage("assemble",[nasm,"-f","bin",flat_source,"-o","bundle/kernel.img"],work,dry); artifacts=["bundle/kernel.img"]
@@ -779,8 +936,16 @@ def build(cfg,work,dry=False,no_smoke=False,overrides=None,fetch=False,skip_fact
                 rc=run_stage("smoke",["./bundle/kernel.hosted"],work,dry,allow_rc=True)
                 print(f"  [smoke] self-tests: {rc} failure(s)"+("  OK" if rc==0 else "  INVESTIGATE"))
         else:
-            run_stage("assemble",[nasm,"-f","elf64","kernel.asm","-o","kernel.o"],work,dry)
-            run_stage("link",[ld,"-m","elf_x86_64","-nostdlib","-T","link.ld","-o","bundle/kernel.elf","kernel.o"]+glue_objs,work,dry); artifacts=["bundle/kernel.elf"]
+            run_stage("assemble",[nasm,"-f","elf64","kernel.multiboot2.asm","-o","kernel.o"],work,dry)
+            run_stage("link",[ld,"-m","elf_x86_64","-nostdlib","-z","max-page-size=0x1000","-T","link.ld","-o","bundle/kernel.elf","kernel.o"],work,dry)
+            artifacts=["bundle/kernel.elf"]
+    validations=[]
+    if not dry:
+        if boot=="long64": validations.append(validate_long64_image(work/"bundle"/"kernel.img"))
+        elif boot=="multiboot2":
+            validations.append(validate_multiboot2_elf(work/"bundle"/"kernel.elf"))
+            validations.append(validate_with_grub_file(work/"bundle"/"kernel.elf"))
+        else: validations.append({"status":"not-applicable","format":"hosted-elf"})
     sign=b.get("sign",{})
     if sign.get("tool","none")!="none" and sign.get("command"):
         sigs=[]
@@ -790,8 +955,29 @@ def build(cfg,work,dry=False,no_smoke=False,overrides=None,fetch=False,skip_fact
         artifacts+=sigs
     if not skip_factories: run_factories(cfg,work,dry,stage_filter="post")
     if not dry:
-        manifest["artifacts"]=[{"path":a,"sha384":sha384(work/a)} for a in artifacts if (work/a).exists()]
+        manifest["artifacts"]=[{"path":a,"sha384":sha384(work/a),"size_bytes":(work/a).stat().st_size} for a in artifacts if (work/a).exists()]
+        manifest["build"]={"status":"linked","boot_test":"not-run","format":{"long64":"raw-bios-image","hosted":"hosted-elf","multiboot2":"multiboot2-elf64"}[boot]}
         (work/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
+        report={"schema":"genlowl.build-report/v1","name":cfg.name,"profile":cfg.profile,"boot":boot,
+                "status":"linked","artifacts":manifest["artifacts"],"validation":validations,
+                "toolchain":{"lowlc":lowlc.name,"lowlc_sha384":sha384(lowlc) if lowlc.is_file() else None,
+                             "nasm":nasm.name,"nasm_version":tool_version(nasm,"-v"),
+                             "ld":ld.name,"ld_version":tool_version(ld,"--version")},
+                "reproducibility":{"source_date_epoch":os.environ.get("SOURCE_DATE_EPOCH"),
+                                   "definition_sha384":sha384(cfg.src) if cfg.src.is_file() else None,
+                                   "template_sha384":{f:sha384(loader.root/f) for f in loader.list_all()}},
+                "boot_test":{"status":"not-run","reason":"QEMU boot test was not requested"}}
+        boot_report={"status":"not-run","reason":"QEMU boot test was not requested"}
+        if boot_test:
+            qemu_path=resolve_tool(qemu,cfg.base,False)
+            boot_report=run_qemu_boot_test(qemu_path,boot,work,boot_timeout,cfg.name)
+            report["boot_test"]=boot_report
+            manifest["build"]["boot_test"]=boot_report["status"]
+            (work/"manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
+        (work/"bundle"/"boot-test.json").write_text(json.dumps(boot_report,indent=2)+"\n")
+        (work/"bundle"/"build-report.json").write_text(json.dumps(report,indent=2)+"\n")
+        if boot_test and boot_report.get("status")=="failed":
+            raise GenLowlError("QEMU boot test failed; see bundle/boot-test.json and logs/qemu-serial.log")
         print(f"gen_lowl: bundle ready -> {work/'bundle'}")
     return manifest
 
@@ -856,7 +1042,8 @@ def cmd_build(args):
     ov={k:getattr(args,k) for k in ("lowlc","nasm","ld","cc","llc","clang") if getattr(args,k)}
     loader=TemplateLoader(args.templates)
     build(cfg,work,dry=args.dry_run,no_smoke=args.no_smoke,overrides=ov,fetch=args.fetch,
-          skip_factories=args.skip_factories,loader=loader)
+          skip_factories=args.skip_factories,loader=loader,boot_test=args.boot_test,
+          qemu=args.qemu,boot_timeout=args.boot_timeout)
 def cmd_sources(args):
     cfg=load_cfg(args.definition,args.set); work=Path(args.workdir or f"{cfg.name}.build"); work.mkdir(parents=True,exist_ok=True); (work/"bundle").mkdir(exist_ok=True)
     recs=resolve_sources(cfg,work,fetch=args.fetch)
@@ -876,9 +1063,9 @@ def cmd_templates(args):
 def cmd_manual(args): print(MANUAL)
 def cmd_schema(args): print(YAML_SCHEMA)
 
-MANUAL="""gen_lowl v0.5.0 -- NEBULA OS kernel factory (LOWL / Intel x86-64)
+MANUAL="""gen_lowl v0.6.0 -- NEBULA OS kernel factory (LOWL / Intel x86-64)
 ====================================================================
-CHANGE (v0.5.0): templates are EXTERNAL. No embedded LOWL strings.
+CHANGE (v0.6.0): boot contracts, configuration-driven modules, and build reports are verified separately.
   Template resolution: --templates DIR > GEN_LOWL_TEMPLATES > ./templates
   Missing template = hard error naming the expected file.
 PIPELINE  sources -> emit LOWL+glue (from templates/) -> lowlc -> nasm
@@ -926,9 +1113,9 @@ runtimes:
 drivers:
   model: hybrid               # native|linux_adapter|windows_adapter|hybrid
   devices:
-    - {id: com1, class: serial, backend: native, io: {base: "0x3F8", irq: 4}}
-    - {id: host0, class: block, backend: linux_adapter, host_path: "/tmp/disk.img"}
-display: {server: cppux, fb: {width: 1024, height: 768, bpp: 32}}
+    - {id: com1, class: serial, backend: native, transport: none, io: {base: "0x3F8", irq: 4}}
+    - {id: disk0, class: block, backend: native, transport: virtio}
+display: {server: ui, fb: {width: 1024, height: 768, bpp: 32}}
 security:
   model: capability
   secure_boot: true
@@ -989,7 +1176,11 @@ def main(argv=None):
     pr=sub.add_parser("build"); common(pr); pr.add_argument("-o","--workdir")
     pr.add_argument("--dry-run",action="store_true"); pr.add_argument("--no-smoke",action="store_true")
     pr.add_argument("--fetch",action="store_true"); pr.add_argument("--skip-factories",action="store_true")
-    pr.add_argument("--lowlc"); pr.add_argument("--nasm"); pr.add_argument("--ld"); pr.add_argument("--cc"); pr.add_argument("--llc"); pr.add_argument("--clang"); pr.set_defaults(fn=cmd_build)
+    pr.add_argument("--lowlc"); pr.add_argument("--nasm"); pr.add_argument("--ld"); pr.add_argument("--cc"); pr.add_argument("--llc"); pr.add_argument("--clang")
+    pr.add_argument("--boot-test",action="store_true",help="run QEMU boot verification after linking")
+    pr.add_argument("--qemu",default="qemu-system-x86_64",help="QEMU system emulator")
+    pr.add_argument("--boot-timeout",type=int,default=8,help="seconds to wait for the kernel ready marker")
+    pr.set_defaults(fn=cmd_build)
     pr=sub.add_parser("sources"); common(pr,boot=False); pr.add_argument("-o","--workdir"); pr.add_argument("--fetch",action="store_true"); pr.set_defaults(fn=cmd_sources)
     pr=sub.add_parser("factories"); common(pr,boot=False); pr.add_argument("-o","--workdir"); pr.add_argument("--run",action="store_true"); pr.set_defaults(fn=cmd_factories)
     pr=sub.add_parser("templates"); pr.add_argument("--templates",metavar="DIR",default=None); pr.set_defaults(fn=cmd_templates)
