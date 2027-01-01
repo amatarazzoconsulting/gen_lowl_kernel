@@ -1,0 +1,20 @@
+// templates/fs/devfs.lowl.tmpl -- no tokens
+static devfs_path_buf: array<u8, 64>
+fn devfs_mkpath(name: string) -> string:
+    devfs_path_buf[0]=47; devfs_path_buf[1]=100; devfs_path_buf[2]=101
+    devfs_path_buf[3]=118; devfs_path_buf[4]=47
+    let l=str_len(name)
+    if l>50: l=50
+    for i in 0..l: devfs_path_buf[5+i]=name[i] as u8
+    devfs_path_buf[5+l]=0
+    return (&devfs_path_buf[0]) as string
+fn devfs_init():
+    let mut d=vfs_create("/dev",1)
+fn devfs_add(name: string, drv_id: u64):
+    let path=devfs_mkpath(name)
+    let idx=vfs_resolve(path,VK_DEV)
+    if idx>=0: inodes[idx as u64].priv=drv_id
+fn devfs_add_block(name: string, blk_id: u64):
+    let path=devfs_mkpath(name)
+    let idx=vfs_resolve(path,VK_DEV)
+    if idx>=0: inodes[idx as u64].priv=blk_id|0x80000000
