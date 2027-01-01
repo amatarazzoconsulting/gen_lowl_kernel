@@ -1,16 +1,310 @@
 // templates/net/net.lowl.tmpl
 // token: @@NET_ENABLED@@
-// tier: scaffold; TCP/TLS needs genetic_cipher + full stack bring-up
+// Core network. AF_UNIX lives in net/unix; inet fds are encoded 1000+idx.
+// TCP/TLS terminate at genetic_cipher hooks (crypto.use).
 static net_enabled: u64=@@NET_ENABLED@@
+struct NetIf:
+    used: u64
+    kind: u64
+    mac: u64
+    mtu: u64
+    up: u64
+    drv: u64
+    ip: u64
+    mask: u64
+    gw: u64
+static netifs: array<NetIf, 8>
+static netif_count: u64=0
+struct ArpEnt:
+    used: u64
+    ip: u64
+    mac: u64
+static arp_tab: array<ArpEnt, 16>
+struct InetSock:
+    used: u64
+    typ: u64
+    lport: u64
+    rport: u64
+    rip: u64
+    ring: u64
+    head: u64
+    tail: u64
+    cnt: u64
+static inet_socks: array<InetSock, 16>
+static net_tx_buf: array<u8, 2048>
+static net_ip_id: u64=1
+fn netif_register(kind: u64, mac: u64, drv: u64) -> u64:
+    if netif_count>=8: return 0
+    let n=&netifs[netif_count]
+    n.used=1; n.kind=kind; n.mac=mac; n.mtu=1500; n.up=1
+    n.drv=drv; n.ip=0; n.mask=0; n.gw=0
+    netif_count=netif_count+1
+    return netif_count-1
+fn netif_set_ip(idx: u64, ip: u64, mask: u64, gw: u64):
+    if idx>=netif_count: return
+    netifs[idx].ip=ip; netifs[idx].mask=mask; netifs[idx].gw=gw
 fn net_init():
     if net_enabled==0: return
-    kprint("[net] up\n")
-fn sock_sys(domain: u64, typ: u64, proto: u64) -> i64:
+    let mut lo=netif_register(4,0,0)
+    kprint("[net] up; interfaces: "); kprint_dec(netif_count); kprint("\n")
+fn netif_xmit(idx: u64, buf: ptr<u8>, len: u64) -> i64:
+    if idx>=netif_count: return -19
+    let n=&netifs[idx]
+    if n.up==0: return -19
+    switch n.kind:
+        case 1: return virtio_net_send(buf,len)
+        case 2: return driver_write(n.drv,buf,len)
+        case 3: return wifi_data_xmit(buf,len)
+        case 4:
+            net_rx_frame(buf,len,idx)
+            return len as i64
+        default: return -38
+fn eth_write_mac(buf: ptr<u8>, off: u64, mac: u64):
+    for i in 0..6: buf[off+i]=((mac>>(i*8))&0xFF) as u8
+fn eth_read_mac(buf: ptr<u8>, off: u64) -> u64:
+    let mut m: u64=0
+    for i in 0..6: m=m|((buf[off+i] as u64)<<(i*8))
+    return m
+fn arp_lookup(ip: u64) -> u64:
+    for i in 0..16:
+        if arp_tab[i].used==1 and arp_tab[i].ip==ip: return arp_tab[i].mac
+    return 0
+fn arp_learn(ip: u64, mac: u64):
+    for i in 0..16:
+        if arp_tab[i].used==1 and arp_tab[i].ip==ip:
+            arp_tab[i].mac=mac
+            return
+    for i in 0..16:
+        if arp_tab[i].used==0:
+            arp_tab[i].used=1; arp_tab[i].ip=ip; arp_tab[i].mac=mac
+            return
+fn arp_request(idx: u64, ip: u64):
+    let b=&net_tx_buf[0]
+    for i in 0..42: b[i]=0
+    eth_write_mac(b,0,0xFFFFFFFFFFFF)
+    eth_write_mac(b,6,netifs[idx].mac)
+    b[12]=8; b[13]=6
+    b[15]=1
+    b[16]=8; b[17]=0; b[18]=6; b[19]=4
+    b[21]=1
+    eth_write_mac(b,22,netifs[idx].mac)
+    let sip=(b as u64+28) as ptr<u32>
+    sip[0]=netifs[idx].ip as u32
+    let tip=(b as u64+38) as ptr<u32>
+    tip[0]=ip as u32
+    let mut r=netif_xmit(idx,b,42)
+fn arp_handle(buf: ptr<u8>, len: u64, idx: u64):
+    if len<42: return
+    let op=(buf[20] as u64)<<8|(buf[21] as u64)
+    let sha=eth_read_mac(buf,22)
+    let sip=((buf[28] as u64))|((buf[29] as u64)<<8)|((buf[30] as u64)<<16)|((buf[31] as u64)<<24)
+    let tip=((buf[38] as u64))|((buf[39] as u64)<<8)|((buf[40] as u64)<<16)|((buf[41] as u64)<<24)
+    arp_learn(sip,sha)
+    if op==1 and tip==netifs[idx].ip:
+        let b=&net_tx_buf[0]
+        for i in 0..42: b[i]=buf[i]
+        eth_write_mac(b,0,sha)
+        eth_write_mac(b,6,netifs[idx].mac)
+        b[21]=2
+        eth_write_mac(b,22,netifs[idx].mac)
+        let s2=(b as u64+28) as ptr<u32>
+        s2[0]=netifs[idx].ip as u32
+        eth_write_mac(b,32,sha)
+        let t2=(b as u64+38) as ptr<u32>
+        t2[0]=sip as u32
+        let mut r=netif_xmit(idx,b,42)
+fn inet_checksum(addr: u64, len: u64) -> u64:
+    let p=addr as ptr<u8>
+    let mut sum: u64=0
+    let mut i: u64=0
+    while i+1<len:
+        sum=sum+((p[i] as u64)<<8)+(p[i+1] as u64)
+        i=i+2
+    if i<len: sum=sum+((p[i] as u64)<<8)
+    while (sum>>16)!=0: sum=(sum&0xFFFF)+(sum>>16)
+    return (~sum)&0xFFFF
+fn ipv4_send(idx: u64, proto: u64, dst_ip: u64, payload: ptr<u8>, plen: u64) -> i64:
+    let mac=arp_lookup(dst_ip)
+    if mac==0:
+        arp_request(idx,dst_ip)
+        return -11
+    let b=&net_tx_buf[0]
+    eth_write_mac(b,0,mac)
+    eth_write_mac(b,6,netifs[idx].mac)
+    b[12]=8; b[13]=0
+    let h=(b as u64+14) as ptr<u8>
+    h[0]=0x45; h[1]=0
+    let tl=20+plen
+    h[2]=(tl>>8) as u8; h[3]=(tl&0xFF) as u8
+    net_ip_id=net_ip_id+1
+    h[4]=(net_ip_id>>8) as u8; h[5]=(net_ip_id&0xFF) as u8
+    h[6]=0; h[7]=0; h[8]=64; h[9]=proto as u8
+    h[10]=0; h[11]=0
+    let sip=(h as u64+12) as ptr<u32>
+    sip[0]=netifs[idx].ip as u32
+    let dip=(h as u64+16) as ptr<u32>
+    dip[0]=dst_ip as u32
+    let cs=inet_checksum(h as u64,20)
+    h[10]=(cs>>8) as u8; h[11]=(cs&0xFF) as u8
+    for i in 0..plen: h[20+i]=payload[i]
+    return netif_xmit(idx,b,14+tl)
+fn icmp_handle(h: ptr<u8>, ihl: u64, len: u64, idx: u64):
+    if len<8: return
+    if h[0]!=8: return
+    let b=&net_tx_buf[512]
+    for i in 0..len: b[i]=h[i]
+    b[0]=0
+    b[2]=0; b[3]=0
+    let cs=inet_checksum(b as u64,len)
+    b[2]=(cs>>8) as u8; b[3]=(cs&0xFF) as u8
+    let sip=((h[12] as u64))|((h[13] as u64)<<8)|((h[14] as u64)<<16)|((h[15] as u64)<<24)
+    let mut r=ipv4_send(idx,1,sip,b,len)
+fn udp_deliver(h: ptr<u8>, len: u64, src_ip: u64):
+    if len<8: return
+    let dport=((h[2] as u64)<<8)|(h[3] as u64)
+    let ulen=((h[4] as u64)<<8)|(h[5] as u64)
+    for i in 0..16:
+        if inet_socks[i].used==1 and inet_socks[i].lport==dport:
+            let s=&inet_socks[i]
+            let mut n=ulen-8
+            if n>len-8: n=len-8
+            if n>4096-s.cnt: n=4096-s.cnt
+            for k in 0..n:
+                let d=s.ring as ptr<u8>
+                d[s.tail]=h[8+k]
+                s.tail=(s.tail+1)%4096
+                s.cnt=s.cnt+1
+            ux_wake()
+            return
+fn ipv4_handle(buf: ptr<u8>, len: u64, idx: u64):
+    if len<34: return
+    let h=(buf as u64+14) as ptr<u8>
+    let ihl=((h[0]&0xF) as u64)*4
+    let tl=((h[2] as u64)<<8)|(h[3] as u64)
+    if tl>len-14: return
+    let dip=((h[16] as u64))|((h[17] as u64)<<8)|((h[18] as u64)<<16)|((h[19] as u64)<<24)
+    if netifs[idx].ip!=0 and dip!=netifs[idx].ip and dip!=0xFFFFFFFF: return
+    let proto=h[9] as u64
+    let pay=(h as u64+ihl) as ptr<u8>
+    let plen=tl-ihl
+    if proto==1: icmp_handle(pay,ihl,plen,idx)
+    elif proto==17: udp_deliver(pay,plen,0)
+fn net_rx_frame(buf: ptr<u8>, len: u64, idx: u64):
+    if len<14: return
+    let ty=((buf[12] as u64)<<8)|(buf[13] as u64)
+    if ty==0x0806: arp_handle(buf,len,idx)
+    elif ty==0x0800: ipv4_handle(buf,len,idx)
+fn net_rx_poll():
+    if net_enabled==0: return
+    virtio_net_poll()
+    wifi_rx_poll()
+fn inet_socket(typ: u64) -> i64:
     let p=proc_ptrs[current]
-    if typ==1:
-        if cap_check(p.caps,CAP_NET_CLIENT)==false and cap_check(p.caps,CAP_NET_SERVER)==false: return -13
-    return -38
+    if cap_check(p.caps,CAP_NET_CLIENT)==false and cap_check(p.caps,CAP_NET_SERVER)==false: return -13
+    if typ!=2: return -38
+    for i in 0..16:
+        if inet_socks[i].used==0:
+            let r=kalloc(4096)
+            if r==0: return -12
+            inet_socks[i].used=1; inet_socks[i].typ=typ
+            inet_socks[i].lport=0; inet_socks[i].rport=0; inet_socks[i].rip=0
+            inet_socks[i].ring=r; inet_socks[i].head=0; inet_socks[i].tail=0; inet_socks[i].cnt=0
+            return (1000+i) as i64
+    return -24
+fn sock_sys(domain: u64, typ: u64, proto: u64) -> i64:
+    if domain==1: return ux_socket(typ)
+    if domain==2: return inet_socket(typ)
+    return -97
+fn sys_bind(fd: i64, addr: u64, len: u64) -> i64:
+    if fd>=1000:
+        let i=(fd-1000) as u64
+        if i>=16 or inet_socks[i].used==0: return -9
+        let fam=addr as ptr<u16>
+        if fam[0]!=2: return -97
+        let port=((((addr+2) as ptr<u8>)[0] as u64)<<8)|(((addr+2) as ptr<u8>)[1] as u64)
+        inet_socks[i].lport=port
+        return 0
+    if fd<0 or fd>=64: return -9
+    let f=&files[fd as u64]
+    if f.used==0 or inodes[f.node].kind!=VK_SOCK: return -88
+    return ux_bind(inodes[f.node].priv,addr,len)
+fn sys_connect(fd: i64, addr: u64, len: u64) -> i64:
+    if fd>=1000:
+        let i=(fd-1000) as u64
+        if i>=16 or inet_socks[i].used==0: return -9
+        let p=(addr+2) as ptr<u8>
+        inet_socks[i].rport=((p[0] as u64)<<8)|(p[1] as u64)
+        inet_socks[i].rip=(p[2] as u64)|((p[3] as u64)<<8)|((p[4] as u64)<<16)|((p[5] as u64)<<24)
+        return 0
+    if fd<0 or fd>=64: return -9
+    let f=&files[fd as u64]
+    if f.used==0 or inodes[f.node].kind!=VK_SOCK: return -88
+    return ux_connect(inodes[f.node].priv,addr,len)
+fn sys_listen(fd: i64, backlog: u64) -> i64:
+    if fd>=1000: return -38
+    if fd<0 or fd>=64: return -9
+    let f=&files[fd as u64]
+    if f.used==0 or inodes[f.node].kind!=VK_SOCK: return -88
+    return ux_listen(inodes[f.node].priv,backlog)
+fn sys_accept(fd: i64, flags: u64) -> i64:
+    if fd>=1000: return -38
+    if fd<0 or fd>=64: return -9
+    let f=&files[fd as u64]
+    if f.used==0 or inodes[f.node].kind!=VK_SOCK: return -88
+    return ux_accept(inodes[f.node].priv,flags)
+fn sys_sendto(fd: i64, buf: ptr<u8>, len: u64, flags: u64, addr: u64) -> i64:
+    if fd>=1000:
+        let i=(fd-1000) as u64
+        if i>=16 or inet_socks[i].used==0: return -9
+        let s=&inet_socks[i]
+        let mut rip=s.rip
+        let mut rport=s.rport
+        if addr!=0:
+            let p=(addr+2) as ptr<u8>
+            rport=((p[0] as u64)<<8)|(p[1] as u64)
+            rip=(p[2] as u64)|((p[3] as u64)<<8)|((p[4] as u64)<<16)|((p[5] as u64)<<24)
+        if rport==0: return -89
+        let ub=&net_tx_buf[512]
+        ub[0]=(s.lport>>8) as u8; ub[1]=(s.lport&0xFF) as u8
+        ub[2]=(rport>>8) as u8; ub[3]=(rport&0xFF) as u8
+        let ul=8+len
+        ub[4]=(ul>>8) as u8; ub[5]=(ul&0xFF) as u8
+        ub[6]=0; ub[7]=0
+        for k in 0..len: ub[8+k]=buf[k]
+        return ipv4_send(0,17,rip,ub,ul)
+    if fd<0 or fd>=64: return -9
+    return vfs_write(fd,buf,len)
+fn sys_recvfrom(fd: i64, buf: ptr<u8>, len: u64, flags: u64) -> i64:
+    if fd>=1000:
+        let i=(fd-1000) as u64
+        if i>=16 or inet_socks[i].used==0: return -9
+        let s=&inet_socks[i]
+        let mut guard: u64=0
+        while s.cnt==0:
+            if (flags&0x800)!=0: return -11
+            ux_wait()
+            guard=guard+1
+            if guard>1000: return -11
+        let mut r: u64=0
+        while r<len and s.cnt>0:
+            buf[r]=(s.ring as ptr<u8>)[s.head]
+            s.head=(s.head+1)%4096
+            s.cnt=s.cnt-1
+            r=r+1
+        return r as i64
+    if fd<0 or fd>=64: return -9
+    return vfs_read(fd,buf,len)
+fn sys_shutdown(fd: i64, how: u64) -> i64:
+    if fd>=1000: return 0
+    if fd<0 or fd>=64: return -9
+    let f=&files[fd as u64]
+    if f.used==0 or inodes[f.node].kind!=VK_SOCK: return -88
+    return ux_shutdown(inodes[f.node].priv,how)
 fn net_send(buf: ptr<u8>, len: u64) -> i64:
     if net_enabled==0: return -19
+    if netif_count==0: return -19
+    return netif_xmit(0,buf,len)
+fn tls_record_encrypt(buf: ptr<u8>, len: u64) -> i64:
+    let p=proc_ptrs[current]
+    if cap_check(p.caps,CAP_CRYPTO_USE)==false: return -13
     return -38
-fn tls_record_encrypt(buf: ptr<u8>, len: u64) -> i64: return -38
