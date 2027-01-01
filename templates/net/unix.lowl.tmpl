@@ -1,0 +1,208 @@
+// templates/net/unix.lowl.tmpl -- no tokens
+// AF_UNIX: path binding in the VFS namespace, backlog 2, socketpair, shutdown.
+// Caps: ipc.send / ipc.recv. Cooperative blocking via PROC_WAITING.
+static UX_STREAM: u64=1
+static UX_DGRAM: u64=2
+static UX_IDLE: u64=1
+static UX_BOUND: u64=2
+static UX_LISTEN: u64=3
+static UX_CONN: u64=4
+struct UxSock:
+    used: u64
+    typ: u64
+    state: u64
+    peer: u64
+    ring: u64
+    head: u64
+    tail: u64
+    cnt: u64
+    owner: u64
+    node: u64
+    shut: u64
+    path: string
+static ux_socks: array<UxSock, 32>
+static ux_acceptq: array<u64, 64>
+static ux_qlen: array<u64, 32>
+static ux_ring_size: u64=4096
+fn ux_alloc(typ: u64) -> i64:
+    for i in 0..32:
+        if ux_socks[i].used==0:
+            let r=kalloc(ux_ring_size)
+            if r==0: return -12
+            let s=&ux_socks[i]
+            s.used=1; s.typ=typ; s.state=UX_IDLE; s.peer=0xFFFFFFFFFFFFFFFF
+            s.ring=r; s.head=0; s.tail=0; s.cnt=0
+            s.owner=proc_ptrs[current].pid; s.node=0xFFFFFFFFFFFFFFFF
+            s.shut=0; s.path=""
+            ux_qlen[i]=0
+            return i as i64
+    return -24
+fn ux_socket(typ: u64) -> i64:
+    let p=proc_ptrs[current]
+    if cap_check(p.caps,CAP_IPC_SEND)==false and cap_check(p.caps,CAP_IPC_RECV)==false: return -13
+    if typ!=UX_STREAM and typ!=UX_DGRAM: return -22
+    return ux_alloc(typ)
+fn ux_wake():
+    for i in 0..proc_count:
+        if proc_ptrs[i].state==PROC_WAITING: proc_ptrs[i].state=PROC_READY
+fn ux_wait():
+    let p=proc_ptrs[current]
+    p.state=PROC_WAITING
+    let mut pid=schedule()
+fn ux_find_listener(path: string) -> i64:
+    for i in 0..inode_count:
+        if inodes[i].used==1 and inodes[i].kind==VK_SOCK and str_eq(inodes[i].name,path):
+            if ux_socks[inodes[i].priv].state==UX_LISTEN: return inodes[i].priv as i64
+    return -1
+fn ux_bind(idx: u64, addr: u64, len: u64) -> i64:
+    if idx>=32 or ux_socks[idx].used==0: return -9
+    let fam=addr as ptr<u16>
+    if fam[0]!=1: return -97
+    let path=(addr+2) as string
+    for i in 0..inode_count:
+        if inodes[i].used==1 and inodes[i].kind==VK_SOCK and str_eq(inodes[i].name,path): return -98
+    let stored=path_last_name(path,0,str_len(path))
+    let n=vnode_alloc(VK_SOCK,stored,0)
+    if n==0: return -24
+    inodes[n-1].priv=idx
+    ux_socks[idx].node=n-1
+    ux_socks[idx].path=stored
+    ux_socks[idx].state=UX_BOUND
+    return 0
+fn ux_listen(idx: u64, backlog: u64) -> i64:
+    if idx>=32 or ux_socks[idx].used==0: return -9
+    if ux_socks[idx].state!=UX_BOUND: return -22
+    ux_socks[idx].state=UX_LISTEN
+    return 0
+fn ux_connect(idx: u64, addr: u64, len: u64) -> i64:
+    if idx>=32 or ux_socks[idx].used==0: return -9
+    let path=(addr+2) as string
+    let ls=ux_find_listener(path)
+    if ls<0: return -111
+    let s=&ux_socks[idx]
+    if s.typ==UX_DGRAM:
+        s.peer=ls as u64
+        s.state=UX_CONN
+        return 0
+    let srv=ux_alloc(UX_STREAM)
+    if srv<0: return srv
+    ux_socks[srv as u64].peer=idx
+    ux_socks[srv as u64].state=UX_CONN
+    s.peer=srv as u64
+    s.state=UX_CONN
+    if ux_qlen[ls as u64]>=2: return -111
+    ux_acceptq[(ls as u64)*2+ux_qlen[ls as u64]]=srv as u64
+    ux_qlen[ls as u64]=ux_qlen[ls as u64]+1
+    ux_wake()
+    return 0
+fn ux_accept(idx: u64, flags: u64) -> i64:
+    if idx>=32 or ux_socks[idx].used==0: return -9
+    if ux_socks[idx].state!=UX_LISTEN: return -22
+    let mut guard: u64=0
+    while ux_qlen[idx]==0:
+        if (flags&0x800)!=0: return -11
+        ux_wait()
+        guard=guard+1
+        if guard>1000: return -11
+    let srv=ux_acceptq[idx*2]
+    ux_acceptq[idx*2]=ux_acceptq[idx*2+1]
+    ux_qlen[idx]=ux_qlen[idx]-1
+    let n=vnode_alloc(VK_SOCK,"[accepted]",0)
+    if n==0: return -24
+    inodes[n-1].priv=srv
+    ux_socks[srv].node=n-1
+    return fd_alloc(n-1,flags)
+fn ux_ring_write(dst: u64, buf: ptr<u8>, len: u64, flags: u64) -> i64:
+    let s=&ux_socks[dst]
+    let mut r: u64=0
+    let mut guard: u64=0
+    while r<len:
+        if s.cnt==ux_ring_size:
+            if (flags&0x800)!=0:
+                if r>0: return r as i64
+                return -11
+            ux_wait()
+            guard=guard+1
+            if guard>1000: return -11
+        else:
+            let d=s.ring as ptr<u8>
+            d[s.tail]=buf[r]
+            s.tail=(s.tail+1)%ux_ring_size
+            s.cnt=s.cnt+1
+            r=r+1
+    ux_wake()
+    return r as i64
+fn ux_send(idx: u64, buf: ptr<u8>, len: u64, flags: u64) -> i64:
+    let p=proc_ptrs[current]
+    if cap_check(p.caps,CAP_IPC_SEND)==false: return -13
+    if idx>=32 or ux_socks[idx].used==0: return -9
+    let s=&ux_socks[idx]
+    if (s.shut&2)!=0: return -32
+    if s.peer==0xFFFFFFFFFFFFFFFF: return -32
+    if ux_socks[s.peer].used==0: return -32
+    return ux_ring_write(s.peer,buf,len,flags)
+fn ux_recv(idx: u64, buf: ptr<u8>, len: u64, flags: u64) -> i64:
+    let p=proc_ptrs[current]
+    if cap_check(p.caps,CAP_IPC_RECV)==false: return -13
+    if idx>=32 or ux_socks[idx].used==0: return -9
+    let s=&ux_socks[idx]
+    let mut guard: u64=0
+    while s.cnt==0:
+        if (s.shut&1)!=0: return 0
+        if s.peer!=0xFFFFFFFFFFFFFFFF and ux_socks[s.peer].used==0: return 0
+        if (flags&0x800)!=0: return -11
+        ux_wait()
+        guard=guard+1
+        if guard>1000: return -11
+    let mut r: u64=0
+    while r<len and s.cnt>0:
+        buf[r]=(s.ring as ptr<u8>)[s.head]
+        s.head=(s.head+1)%ux_ring_size
+        s.cnt=s.cnt-1
+        r=r+1
+    ux_wake()
+    return r as i64
+fn ux_shutdown(idx: u64, how: u64) -> i64:
+    if idx>=32 or ux_socks[idx].used==0: return -9
+    if how==0: ux_socks[idx].shut=ux_socks[idx].shut|1
+    if how==1: ux_socks[idx].shut=ux_socks[idx].shut|2
+    if how==2: ux_socks[idx].shut=3
+    ux_wake()
+    return 0
+fn ux_close(idx: u64):
+    if idx>=32 or ux_socks[idx].used==0: return
+    let s=&ux_socks[idx]
+    if s.node!=0xFFFFFFFFFFFFFFFF: inodes[s.node].used=0
+    kfree(s.ring)
+    s.used=0
+    ux_wake()
+fn ux_socketpair(typ: u64, fds: ptr<u64>) -> i64:
+    let a=ux_alloc(typ)
+    if a<0: return a
+    let b=ux_alloc(typ)
+    if b<0:
+        ux_close(a as u64)
+        return b
+    ux_socks[a as u64].peer=b as u64
+    ux_socks[b as u64].peer=a as u64
+    ux_socks[a as u64].state=UX_CONN
+    ux_socks[b as u64].state=UX_CONN
+    let na=vnode_alloc(VK_SOCK,"[pair]",0)
+    let nb=vnode_alloc(VK_SOCK,"[pair]",0)
+    if na==0 or nb==0: return -24
+    inodes[na-1].priv=a as u64
+    inodes[nb-1].priv=b as u64
+    ux_socks[a as u64].node=na-1
+    ux_socks[b as u64].node=nb-1
+    let fa=fd_alloc(na-1,0)
+    let fb=fd_alloc(nb-1,0)
+    if fa<0 or fb<0: return -24
+    fds[0]=fa as u64
+    fds[1]=fb as u64
+    return 0
+fn ux_fd_open(idx: u64, flags: u64) -> i64:
+    if idx>=32 or ux_socks[idx].used==0: return -9
+    return fd_alloc(ux_socks[idx].node,flags)
+fn ux_cnt(idx: u64) -> u64:
+    if idx>=32: return 0
+    return ux_socks[idx].cnt
