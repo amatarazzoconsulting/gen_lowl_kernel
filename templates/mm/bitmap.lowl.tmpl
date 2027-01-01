@@ -22,6 +22,46 @@ fn mm_free_page(addr: u64):
     let p=addr/4096
     if p>=512 and p<mm_total_pages:
         if mm_is_free(p)==false: mm_mark_free(p); mm_free_pages=mm_free_pages+1
+// contiguous runs: DMA queues, PRP pools, heap arena
+fn mm_alloc_pages(n: u64) -> u64:
+    if n==0: return 0
+    let mut run: u64=0
+    let mut start: u64=512
+    let mut p: u64=512
+    while p<mm_total_pages:
+        if mm_is_free(p):
+            if run==0: start=p
+            run=run+1
+            if run==n:
+                for q in start..start+n: mm_mark_used(q)
+                mm_free_pages=mm_free_pages-n
+                return start*4096
+        else:
+            run=0
+        p=p+1
+    return 0
+fn mm_free_run(addr: u64, n: u64):
+    let start=addr/4096
+    for q in start..start+n:
+        if q>=512 and q<mm_total_pages:
+            if mm_is_free(q)==false: mm_mark_free(q); mm_free_pages=mm_free_pages+1
+fn dma_alloc_pages(n: u64) -> u64:
+    let a=mm_alloc_pages(n)
+    if a!=0: memset(a as ptr<u8>,0,n*4096)
+    return a
+// firmware memory-map hooks (E820 / Multiboot2 tag 6)
+fn mm_reserve(addr: u64, len: u64):
+    let mut p=addr/4096
+    let end=(addr+len+4095)/4096
+    while p<end and p<mm_total_pages:
+        if p>=512 and mm_is_free(p): mm_mark_used(p); mm_free_pages=mm_free_pages-1
+        p=p+1
+fn mm_add_region(addr: u64, len: u64):
+    let mut p=(addr+4095)/4096
+    let end=(addr+len)/4096
+    while p<end and p<mm_total_pages:
+        if p>=512 and mm_is_free(p)==false: mm_mark_free(p); mm_free_pages=mm_free_pages+1
+        p=p+1
 fn mm_alloc_for(p: ptr<Process>) -> u64:
     if p.mem_used_pages>=p.mem_quota_pages: return 0
     let a=mm_alloc_page()
