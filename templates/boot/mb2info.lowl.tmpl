@@ -1,0 +1,44 @@
+// templates/boot/mb2info.lowl.tmpl -- no tokens
+static mb2_fb_addr: u64=0
+static mb2_fb_w: u64=0
+static mb2_fb_h: u64=0
+static mb2_fb_pitch: u64=0
+static mb2_fb_bpp: u64=0
+static mb2_mod_start: u64=0
+static mb2_mod_end: u64=0
+fn mb2_parse(info: u64, magic: u64):
+    if magic!=0x36D76289: return
+    if info==0: return
+    let mut off: u64=8
+    let mut guard: u64=0
+    while guard<64:
+        let t=(info+off) as ptr<u32>
+        let ty=t[0] as u64
+        let sz=t[1] as u64
+        if ty==0: return
+        if ty==6:
+            let es=(info+off+8) as ptr<u32>
+            let stride=es[0] as u64
+            let mut e=off+16
+            while e+stride<=off+sz:
+                let base=(info+e) as ptr<u64>
+                let len=(info+e+8) as ptr<u64>
+                let et=(info+e+16) as ptr<u32>
+                if et[0]==1: mm_add_region(base[0],len[0])
+                else: mm_reserve(base[0],len[0])
+                e=e+stride
+        if ty==8:
+            let fa=(info+off+8) as ptr<u64>
+            mb2_fb_addr=fa[0]
+            let fp=(info+off+16) as ptr<u32>
+            mb2_fb_pitch=fp[0] as u64
+            mb2_fb_w=fp[1] as u64
+            mb2_fb_h=fp[2] as u64
+            let fb=(info+off+28) as ptr<u8>
+            mb2_fb_bpp=fb[0] as u64
+        if ty==3:
+            let ms=(info+off+8) as ptr<u32>
+            mb2_mod_start=ms[0] as u64
+            mb2_mod_end=ms[1] as u64
+        off=off+((sz+7)&~7)
+        guard=guard+1
