@@ -1,0 +1,41 @@
+; lowlboot stage 1 -- 512-byte MBR. Loads stage 2 (LBA 1..N) to 0x8000.
+; tokens: @@STAGE2_SECTORS@@
+bits 16
+org 0x7C00
+start:
+    cli
+    xor ax,ax
+    mov ds,ax
+    mov es,ax
+    mov ss,ax
+    mov sp,0x7C00
+    sti
+    mov [boot_drv],dl
+    mov si,dap
+    mov ah,0x42
+    int 0x13
+    jc .err
+    cmp word [0x8000],0x4C42      ; 'BL' stage-2 signature
+    jne .err
+    mov dl,[boot_drv]
+    jmp 0x0000:0x8000
+.err:
+    mov si,msg_err
+.p: lodsb
+    test al,al
+    jz .h
+    mov ah,0x0E
+    int 0x10
+    jmp .p
+.h: hlt
+    jmp .h
+align 4
+dap:
+    db 0x10,0
+    dw @@STAGE2_SECTORS@@
+    dw 0x8000,0x0000
+    dq 1
+boot_drv: db 0
+msg_err: db "lowlboot E",0
+times 510-($-$$) db 0
+dw 0xAA55
