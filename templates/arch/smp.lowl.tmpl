@@ -1,10 +1,31 @@
 // templates/arch/smp.lowl.tmpl
 // token: @@SMP@@
-// tier: scaffold; AP startup needs APIC/INIT-SIPI bring-up
+// tier: real INIT-SIPI-SIPI + glue trampoline; QEMU -smp bring-up pending
 static smp_cpus: u64=@@SMP@@
-fn apic_init():
-    if smp_cpus<=1: return
-    kprint("[apic] init\n")
+static smp_ap_ok: u64=0
+static smp_blob_start: u64=0
+static smp_blob_len: u64=0
+static smp_ap_stack_base: u64=0
+fn smp_delay():
+    for i in 0..200000: asm("pause")
 fn smp_boot_aps():
     if smp_cpus<=1: return
-    kprint("[smp] AP startup (bring-up)\n")
+    if apic_on==0:
+        kprint("[smp] needs APIC\n")
+        return
+    asm("call lowl_smp_blob_info")
+    if smp_blob_len==0 or smp_blob_len>2048: panic("smp: bad trampoline")
+    memcpy(0x8000 as ptr<u8>,smp_blob_start as ptr<u8>,smp_blob_len)
+    smp_ap_stack_base=mm_alloc_pages(smp_cpus*2)
+    if smp_ap_stack_base==0: panic("smp: no AP stacks")
+    apic_send_ipi(0,0xC4500)
+    smp_delay()
+    apic_send_ipi(0,0xC4608)
+    smp_delay()
+    apic_send_ipi(0,0xC4608)
+    let mut guard: u64=0
+    while smp_ap_ok<smp_cpus-1:
+        smp_delay()
+        guard=guard+1
+        if guard>100: break
+    kprint("[smp] online: "); kprint_dec(smp_ap_ok+1); kprint("\n")
