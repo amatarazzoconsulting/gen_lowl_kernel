@@ -1,0 +1,97 @@
+// templates/drivers/ahci.lowl.tmpl
+// token: @@AHCI_SECTORS@@
+// tier: DMA read/write path real; IDENTIFY (PIO-data-in) bring-up pending,
+// capacity comes from the definition until then.
+static ahci_bar: u64=0
+static ahci_clb: u64=0
+static ahci_fb: u64=0
+static ahci_ct: u64=0
+static ahci_ready: u64=0
+static ahci_pcie_idx: u64=0
+static ahci_port: u64=0
+static ahci_irq_hits: u64=0
+fn ahci_pr(off: u64) -> u64: return pcie_mmio_rd32(ahci_bar+0x100+ahci_port*0x80+off)
+fn ahci_pw(off: u64, val: u64): pcie_mmio_wr32(ahci_bar+0x100+ahci_port*0x80+off,val)
+fn ahci_init():
+    let idx=pcie_find(0x010601)
+    if idx<0:
+        kprint("[ahci] no HBA\n")
+        return
+    ahci_pcie_idx=idx as u64
+    pcie_enable(ahci_pcie_idx)
+    ahci_bar=pcie_bar_n(ahci_pcie_idx,5)
+    let ghc=pcie_mmio_rd32(ahci_bar+4)
+    pcie_mmio_wr32(ahci_bar+4,ghc|0x80000000)
+    let mut pi=pcie_mmio_rd32(ahci_bar+0xC)
+    let mut p: u64=0
+    while p<32:
+        if (pi&(1<<p))!=0: break
+        p=p+1
+    if p==32: return
+    ahci_port=p
+    ahci_pw(0x18,ahci_pr(0x18)&~0x11)
+    ahci_pw(0x2C,(ahci_pr(0x2C)&~0xF)|1)
+    let mut guard: u64=0
+    while (ahci_pr(0x28)&0xF)!=3:
+        guard=guard+1
+        if guard>1000000:
+            kprint("[ahci] port no device\n")
+            return
+    ahci_pw(0x2C,ahci_pr(0x2C)&~0xF)
+    ahci_clb=dma_alloc_pages(1)
+    ahci_fb=dma_alloc_pages(1)
+    ahci_ct=dma_alloc_pages(1)
+    if ahci_clb==0 or ahci_fb==0 or ahci_ct==0: panic("ahci: DMA alloc")
+    ahci_pw(0x00,ahci_clb&0xFFFFFFFF); ahci_pw(0x04,ahci_clb>>32)
+    ahci_pw(0x08,ahci_fb&0xFFFFFFFF); ahci_pw(0x0C,ahci_fb>>32)
+    let ch=ahci_clb as ptr<u32>
+    ch[0]=5|(1<<16)
+    ch[1]=0
+    ch[2]=ahci_ct&0xFFFFFFFF
+    ch[3]=ahci_ct>>32
+    ahci_pw(0x18,ahci_pr(0x18)|0x11)
+    let msix=pcie_msix_setup(ahci_pcie_idx,49)
+    if msix==1:
+        let mut ir=irq_register(49,IRQ_AHCI,0)
+    ahci_ready=1
+    let mut ok=block_register(2,65,@@AHCI_SECTORS@@,512,ahci_port)
+    devfs_add_block("sda",65)
+    kprint("[ahci] port "); kprint_dec(ahci_port); kprint(" up\n")
+fn ahci_xfer(write: u64, lba: u64, buf: u64, n: u64, priv: u64) -> i64:
+    if ahci_ready==0: return -19
+    if n>16: n=16
+    let ct=ahci_ct as ptr<u32>
+    for i in 0..32: ct[i]=0
+    ct[0]=5
+    ct[16]=buf&0xFFFFFFFF
+    ct[17]=buf>>32
+    ct[19]=(n*512-1)|0x80000000
+    let fis=(ahci_ct+0x40) as ptr<u8>
+    for i in 0..20: fis[i]=0
+    fis[0]=0x27
+    fis[1]=0x80
+    if write==1: fis[2]=0x35
+    else: fis[2]=0x25
+    fis[4]=(lba&0xFF) as u8
+    fis[5]=((lba>>8)&0xFF) as u8
+    fis[6]=((lba>>16)&0xFF) as u8
+    fis[7]=0x40
+    fis[8]=((lba>>24)&0xFF) as u8
+    fis[9]=((lba>>32)&0xFF) as u8
+    fis[10]=((lba>>40)&0xFF) as u8
+    fis[12]=(n&0xFF) as u8
+    fis[13]=(n>>8) as u8
+    ahci_pw(0x34,0xFFFFFFFF)
+    ahci_pw(0x10,0xFFFFFFFF)
+    ahci_pw(0x38,1)
+    let mut guard: u64=0
+    while (ahci_pr(0x38)&1)!=0:
+        guard=guard+1
+        if guard>50000000: return -110
+        asm("pause")
+    let tfd=ahci_pr(0x20)
+    if (tfd&0x08)!=0 or (tfd&0x01)!=0: return -5
+    return n as i64
+fn ahci_irq():
+    ahci_irq_hits=ahci_irq_hits+1
+    ahci_pw(0x10,ahci_pr(0x10))
