@@ -1,6 +1,16 @@
-set timeout=0
+# tokens: @@NAME@@, @@VERSION@@, @@BOOT_TIMEOUT@@, @@GRUB_MODULES@@
+serial --unit=0 --speed=115200
+terminal_input console serial
+terminal_output console serial
+set timeout=@@BOOT_TIMEOUT@@
 set default=0
-menuentry "lowl kernel" {
+menuentry "@@NAME@@ v@@VERSION@@ (graphical)" {
  multiboot2 /boot/kernel.elf
+@@GRUB_MODULES@@
+ boot
+}
+menuentry "@@NAME@@ v@@VERSION@@ (serial console)" {
+ multiboot2 /boot/kernel.elf console=serial
+@@GRUB_MODULES@@
  boot
 }
