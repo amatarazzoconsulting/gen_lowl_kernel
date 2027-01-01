@@ -1,0 +1,46 @@
+// templates/arch/cpuid.lowl.tmpl -- no tokens
+static cpuid_leaf: u64=0
+static cpuid_subleaf: u64=0
+static cpuid_eax: u64=0
+static cpuid_ebx: u64=0
+static cpuid_ecx: u64=0
+static cpuid_edx: u64=0
+static cpu_has_apic: u64=0
+static cpu_has_x2apic: u64=0
+static cpu_has_nx: u64=0
+static cpu_has_avx2: u64=0
+static cpu_has_tsc_deadline: u64=0
+static cpu_cache_line: u64=64
+static msr_idx: u64=0
+static msr_val: u64=0
+static irq_flags_tmp: u64=0
+static tsc_val: u64=0
+fn cpuid_query(leaf: u64, sub: u64):
+    cpuid_leaf=leaf; cpuid_subleaf=sub
+    asm("call lowl_cpuid")
+fn rdmsr64(idx: u64) -> u64:
+    msr_idx=idx
+    asm("call lowl_rdmsr64")
+    return msr_val
+fn wrmsr64(idx: u64, val: u64):
+    msr_idx=idx; msr_val=val
+    asm("call lowl_wrmsr64")
+fn irq_save(): asm("call lowl_irq_save")
+fn irq_restore(): asm("call lowl_irq_restore")
+fn rdtsc64() -> u64:
+    asm("call lowl_rdtsc")
+    return tsc_val
+fn cpuid_init():
+    cpuid_query(1,0)
+    if (cpuid_edx&0x200)!=0: cpu_has_apic=1
+    if (cpuid_ecx&0x200000)!=0: cpu_has_x2apic=1
+    if (cpuid_ecx&0x1000000)!=0: cpu_has_tsc_deadline=1
+    let cl=(cpuid_ebx>>8)&0xFF
+    if cl>0: cpu_cache_line=cl*8
+    cpuid_query(0x80000001,0)
+    if (cpuid_edx&0x100000)!=0: cpu_has_nx=1
+    cpuid_query(7,0)
+    if (cpuid_ebx&0x20)!=0: cpu_has_avx2=1
+    kprint("[cpu] apic="); kprint_dec(cpu_has_apic)
+    kprint(" x2apic="); kprint_dec(cpu_has_x2apic)
+    kprint(" nx="); kprint_dec(cpu_has_nx); kprint("\n")
