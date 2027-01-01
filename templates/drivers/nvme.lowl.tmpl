@@ -1,0 +1,191 @@
+// templates/drivers/nvme.lowl.tmpl -- no tokens
+// Native NVMe (PCIe class 01:08:02). Admin pair + one I/O pair, qdepth 64,
+// polled completions, optional MSI-X vec 48. PRP1/PRP2/PRP-list DMA.
+// tier: real code; QEMU `-device nvme` bring-up pending
+static NVME_QD: u64=64
+static nvme_bar: u64=0
+static nvme_dstrd: u64=0
+static nvme_asq: u64=0
+static nvme_acq: u64=0
+static nvme_iosq: u64=0
+static nvme_iocq: u64=0
+static nvme_prpl: u64=0
+static nvme_bounce: u64=0
+static nvme_asq_tail: u64=0
+static nvme_acq_head: u64=0
+static nvme_acq_phase: u64=1
+static nvme_sq_tail: u64=0
+static nvme_cq_head: u64=0
+static nvme_cq_phase: u64=1
+static nvme_cid: u64=1
+static nvme_ready: u64=0
+static nvme_nsect: u64=0
+static nvme_secsz: u64=512
+static nvme_pcie_idx: u64=0
+static nvme_stream_pos: u64=0
+static nvme_irq_hits: u64=0
+fn nvme_reg(off: u64) -> u64: return pcie_mmio_rd32(nvme_bar+off)
+fn nvme_regw(off: u64, val: u64): pcie_mmio_wr32(nvme_bar+off,val)
+fn nvme_db(qid: u64, is_cq: u64, val: u64):
+    let off=0x1000+(qid*2+is_cq)*4*(1<<nvme_dstrd)
+    nvme_regw(off,val)
+fn nvme_sqe(sq: u64, tail: u64, opc: u64, nsid: u64, prp1: u64, prp2: u64, c10: u64, c11: u64, c12: u64):
+    let p=(sq+tail*64) as ptr<u32>
+    for i in 0..16: p[i]=0
+    nvme_cid=nvme_cid+1
+    p[0]=(((nvme_cid&0xFFFF)<<16)|opc) as u32
+    p[1]=nsid as u32
+    p[6]=(prp1&0xFFFFFFFF) as u32
+    p[7]=(prp1>>32) as u32
+    p[8]=(prp2&0xFFFFFFFF) as u32
+    p[9]=(prp2>>32) as u32
+    p[10]=c10 as u32; p[11]=c11 as u32; p[12]=c12 as u32
+fn nvme_cqe_poll(cq: u64, head: u64, phase: u64) -> u64:
+    let e=(cq+head*16) as ptr<u32>
+    let st=e[3]>>16
+    if (st&1)==phase: return 1
+    return 0
+fn nvme_admin(opc: u64, nsid: u64, prp1: u64, prp2: u64, c10: u64, c11: u64, c12: u64) -> i64:
+    nvme_sqe(nvme_asq,nvme_asq_tail,opc,nsid,prp1,prp2,c10,c11,c12)
+    nvme_asq_tail=(nvme_asq_tail+1)%NVME_QD
+    nvme_db(0,0,nvme_asq_tail)
+    let mut guard: u64=0
+    while nvme_cqe_poll(nvme_acq,nvme_acq_head,nvme_acq_phase)==0:
+        guard=guard+1
+        if guard>50000000: return -110
+        asm("pause")
+    let e=(nvme_acq+nvme_acq_head*16) as ptr<u32>
+    let status=(e[3]>>17)&0x7FFF
+    nvme_acq_head=(nvme_acq_head+1)%NVME_QD
+    if nvme_acq_head==0: nvme_acq_phase=1-nvme_acq_phase
+    nvme_db(0,1,nvme_acq_head)
+    if status!=0: return -5
+    return 0
+fn nvme_io(opc: u64, lba: u64, buf: u64, nsect: u64) -> i64:
+    if nvme_ready==0: return -19
+    let pages=(nsect*nvme_secsz+4095)/4096
+    let mut prp2: u64=0
+    if pages==2: prp2=buf+4096
+    elif pages>2:
+        let lst=nvme_prpl as ptr<u64>
+        for i in 1..pages: lst[i-1]=buf+i*4096
+        prp2=nvme_prpl
+    nvme_sqe(nvme_iosq,nvme_sq_tail,opc,1,buf,prp2,lba&0xFFFFFFFF,lba>>32,nsect-1)
+    nvme_sq_tail=(nvme_sq_tail+1)%NVME_QD
+    nvme_db(1,0,nvme_sq_tail)
+    let mut guard: u64=0
+    while nvme_cqe_poll(nvme_iocq,nvme_cq_head,nvme_cq_phase)==0:
+        guard=guard+1
+        if guard>50000000: return -110
+        asm("pause")
+    let e=(nvme_iocq+nvme_cq_head*16) as ptr<u32>
+    let status=(e[3]>>17)&0x7FFF
+    nvme_cq_head=(nvme_cq_head+1)%NVME_QD
+    if nvme_cq_head==0: nvme_cq_phase=1-nvme_cq_phase
+    nvme_db(1,1,nvme_cq_head)
+    if status!=0: return -5
+    return 0
+fn nvme_irq():
+    nvme_irq_hits=nvme_irq_hits+1
+fn nvme_xfer(opc: u64, lba: u64, buf: u64, nsect: u64) -> i64:
+    let mut done: u64=0
+    while done<nsect:
+        let mut n=nsect-done
+        if n>256: n=256
+        let r=nvme_io(opc,lba+done,buf+done*nvme_secsz,n)
+        if r<0: return r
+        done=done+n
+    return done as i64
+fn nvme_reset() -> i64:
+    nvme_regw(0x14,0)
+    let mut guard: u64=0
+    while (nvme_reg(0x1C)&1)!=0:
+        guard=guard+1
+        if guard>50000000: return -110
+    let aqa=((NVME_QD-1)<<16)|(NVME_QD-1)
+    nvme_regw(0x24,aqa)
+    nvme_regw(0x28,nvme_asq&0xFFFFFFFF); nvme_regw(0x2C,nvme_asq>>32)
+    nvme_regw(0x30,nvme_acq&0xFFFFFFFF); nvme_regw(0x34,nvme_acq>>32)
+    nvme_regw(0x14,0x00460001)
+    guard=0
+    while (nvme_reg(0x1C)&1)==0:
+        guard=guard+1
+        if guard>50000000: return -110
+    return 0
+fn nvme_init():
+    let idx=pcie_find(0x010802)
+    if idx<0:
+        kprint("[nvme] no controller\n")
+        return
+    nvme_pcie_idx=idx as u64
+    pcie_enable(nvme_pcie_idx)
+    nvme_bar=pcie_bar_n(nvme_pcie_idx,0)
+    if nvme_bar==0: panic("nvme: no BAR0")
+    pcie_map(nvme_bar)
+    let cap=nvme_bar as mmio_ptr<u64>
+    let capv=cap[0]
+    nvme_dstrd=(capv>>32)&0xF
+    nvme_asq=dma_alloc_pages(1)
+    nvme_acq=dma_alloc_pages(1)
+    nvme_iosq=dma_alloc_pages(1)
+    nvme_iocq=dma_alloc_pages(1)
+    nvme_prpl=dma_alloc_pages(1)
+    nvme_bounce=dma_alloc_pages(64)
+    if nvme_asq==0 or nvme_iocq==0 or nvme_bounce==0: panic("nvme: DMA alloc")
+    let r=nvme_reset()
+    if r<0:
+        kprint("[nvme] reset timeout\n")
+        return
+    let idbuf=nvme_bounce
+    let mut ar=nvme_admin(0x06,0,idbuf,0,1,0,0)
+    if ar<0:
+        kprint("[nvme] identify ctl failed\n")
+        return
+    ar=nvme_admin(0x06,1,idbuf,0,0,0,0)
+    if ar<0:
+        kprint("[nvme] identify ns failed\n")
+        return
+    let ns=idbuf as ptr<u64>
+    nvme_nsect=ns[0]
+    let lb=(idbuf+66) as ptr<u8>
+    nvme_secsz=1<<(lb[0] as u64)
+    ar=nvme_admin(0x05,0,nvme_iocq,0,((NVME_QD-1)<<16)|1,1,0)
+    if ar<0:
+        kprint("[nvme] create CQ failed\n")
+        return
+    ar=nvme_admin(0x01,0,nvme_iosq,0,((NVME_QD-1)<<16)|1,1|(1<<16),0)
+    if ar<0:
+        kprint("[nvme] create SQ failed\n")
+        return
+    let mut mq=nvme_admin(0x09,0,0,0,7,0x003F003F,0)
+    let msix=pcie_msix_setup(nvme_pcie_idx,48)
+    if msix==1:
+        let mut ir=irq_register(48,IRQ_NVME,0)
+    nvme_ready=1
+    let mut blk=block_register(1,64,nvme_nsect,nvme_secsz,0)
+    block_scan_parts(64)
+    devfs_add_block("nvme0n1",64)
+    kprint("[nvme] ns1 sectors="); kprint_dec(nvme_nsect)
+    kprint(" secsz="); kprint_dec(nvme_secsz)
+    kprint(" msix="); kprint_dec(msix); kprint("\n")
+class NvmeDriver extends DeviceDriver:
+    private: idx: u64
+    public:
+        fn new(idx: u64) -> NvmeDriver: this.idx=idx; return this
+        override fn probe() -> u64:
+            if nvme_ready==1: return DRV_OK
+            return 1
+        override fn start() -> u64: return DRV_OK
+        override fn stop(): nvme_ready=0
+        override fn read(buf: ptr<u8>, len: u64) -> i64:
+            let r=block_stream_read(64,nvme_stream_pos,buf,len)
+            if r>0: nvme_stream_pos=nvme_stream_pos+(r as u64)
+            return r
+        override fn write(buf: ptr<u8>, len: u64) -> i64:
+            let r=block_stream_write(64,nvme_stream_pos,buf,len)
+            if r>0: nvme_stream_pos=nvme_stream_pos+(r as u64)
+            return r
+        override fn control(cmd: u64, arg: u64) -> i64:
+            if cmd==1: nvme_stream_pos=arg; return 0
+            if cmd==2: return nvme_nsect as i64
+            return DRV_ENOSYS
