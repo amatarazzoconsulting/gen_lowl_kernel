@@ -7,16 +7,7 @@ struct Framebuffer:
     pitch: u64
     bpp: u64
 static fb: Framebuffer
-static event_ring: array<u64, 256>
-static event_head: u64=0
-static event_tail: u64=0
 fn fb_init():
     fb.addr=@@FB_ADDR@@; fb.width=@@FB_W@@; fb.height=@@FB_H@@
     fb.pitch=@@FB_W@@*(@@FB_BPP@@/8); fb.bpp=@@FB_BPP@@
 fn fb_get() -> ptr<Framebuffer>: return &fb
-fn input_push(ev: u64):
-    let n=(event_head+1)%256
-    if n!=event_tail: event_ring[event_head]=ev; event_head=n
-fn input_pop() -> u64:
-    if event_tail==event_head: return 0
-    let e=event_ring[event_tail]; event_tail=(event_tail+1)%256; return e
