@@ -1,0 +1,108 @@
+// templates/bus/pcie.lowl.tmpl -- no tokens
+struct PcieDev:
+    used: u64
+    bus: u64
+    dev: u64
+    func_num: u64
+    vid: u64
+    did: u64
+    class_code: u64
+static pcie_devs: array<PcieDev, 64>
+static pcie_dev_count: u64=0
+static pcie_ready: u64=0
+fn pcie_map(phys: u64):
+    if paging_enabled==1:
+        let mut a=phys&~4095
+        let end=(phys+4096)&~4095
+        while a<=end:
+            if paging_translate(kernel_pml4,a)==0:
+                let mut ok=paging_map_page(kernel_pml4,a,a,PG_RW)
+                if ok==0: panic("pcie: map failed")
+            a=a+4096
+fn pcie_addr(bus: u64, dev: u64, f: u64, off: u64) -> u64:
+    return acpi_mcfg_base+((bus-acpi_mcfg_bus_start)<<20)+(dev<<15)+(f<<12)+off
+fn pcie_rd32(bus: u64, dev: u64, f: u64, off: u64) -> u64:
+    let a=pcie_addr(bus,dev,f,off)
+    pcie_map(a)
+    let p=a as mmio_ptr<u32>
+    return p[0] as u64
+fn pcie_wr32(bus: u64, dev: u64, f: u64, off: u64, val: u64):
+    let a=pcie_addr(bus,dev,f,off)
+    pcie_map(a)
+    let p=a as mmio_ptr<u32>
+    p[0]=val as u32
+fn pcie_mmio_rd32(phys: u64) -> u64:
+    pcie_map(phys)
+    let p=phys as mmio_ptr<u32>
+    return p[0] as u64
+fn pcie_mmio_wr32(phys: u64, val: u64):
+    pcie_map(phys)
+    let p=phys as mmio_ptr<u32>
+    p[0]=val as u32
+fn pcie_init():
+    if acpi_mcfg_base==0:
+        kprint("[pcie] no MCFG; legacy PCI only\n")
+        return
+    for bus in acpi_mcfg_bus_start..acpi_mcfg_bus_end+1:
+        for dev in 0..32:
+            for f in 0..8:
+                let vid=pcie_rd32(bus,dev,f,0)&0xFFFF
+                if vid==0xFFFF or vid==0:
+                    if f==0: break
+                else:
+                    if pcie_dev_count>=64: return
+                    let d=&pcie_devs[pcie_dev_count]
+                    d.used=1; d.bus=bus; d.dev=dev; d.func_num=f
+                    d.vid=vid
+                    let id=pcie_rd32(bus,dev,f,0)
+                    d.did=(id>>16)&0xFFFF
+                    d.class_code=(pcie_rd32(bus,dev,f,8)>>8)&0xFFFFFF
+                    pcie_dev_count=pcie_dev_count+1
+    pcie_ready=1
+    kprint("[pcie] functions: "); kprint_dec(pcie_dev_count); kprint("\n")
+fn pcie_find(class_code: u64) -> i64:
+    for i in 0..pcie_dev_count:
+        if pcie_devs[i].class_code==class_code: return i as i64
+    return -1
+fn pcie_bar_n(idx: u64, n: u64) -> u64:
+    let d=&pcie_devs[idx]
+    let off=0x10+n*4
+    let lo=pcie_rd32(d.bus,d.dev,d.func_num,off)
+    if (lo&6)==4:
+        let hi=pcie_rd32(d.bus,d.dev,d.func_num,off+4)
+        return (lo&0xFFFFFFF0)|(hi<<32)
+    return lo&0xFFFFFFF0
+fn pcie_enable(idx: u64):
+    let d=&pcie_devs[idx]
+    let cmd=pcie_rd32(d.bus,d.dev,d.func_num,4)
+    pcie_wr32(d.bus,d.dev,d.func_num,4,cmd|6)
+fn pcie_cap_walk(idx: u64, want: u64) -> u64:
+    let d=&pcie_devs[idx]
+    let st=pcie_rd32(d.bus,d.dev,d.func_num,4)
+    if ((st>>16)&4)==0: return 0
+    let mut ptr=pcie_rd32(d.bus,d.dev,d.func_num,0x34)&0xFC
+    let mut guard: u64=0
+    while ptr!=0 and guard<48:
+        let hdr=pcie_rd32(d.bus,d.dev,d.func_num,ptr)
+        if (hdr&0xFF)==want: return ptr
+        ptr=(hdr>>8)&0xFC
+        guard=guard+1
+    return 0
+fn pcie_msix_setup(idx: u64, vec: u64) -> u64:
+    let cap=pcie_cap_walk(idx,0x11)
+    if cap==0: return 0
+    let d=&pcie_devs[idx]
+    let tbl=pcie_rd32(d.bus,d.dev,d.func_num,cap+4)
+    let bir=tbl&7
+    let toff=tbl&0xFFFFFFF8
+    let bar=pcie_bar_n(idx,bir)
+    let ent=bar+toff
+    pcie_mmio_wr32(ent,0xFEE00000)
+    pcie_mmio_wr32(ent+4,0)
+    pcie_mmio_wr32(ent+8,vec)
+    pcie_mmio_wr32(ent+12,0)
+    let mc=pcie_rd32(d.bus,d.dev,d.func_num,cap)
+    let mut ctrl=((mc>>16)&0xFFFF)|0x8000
+    ctrl=ctrl&0xBFFF
+    pcie_wr32(d.bus,d.dev,d.func_num,cap,(mc&0xFFFF)|(ctrl<<16))
+    return 1
