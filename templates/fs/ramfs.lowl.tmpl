@@ -1,66 +1,54 @@
 // templates/fs/ramfs.lowl.tmpl -- no tokens
-struct VNode:
-    used: u64
-    is_dir: u64
-    size: u64
-    data: u64
-    name: string
-struct FileDesc:
-    used: u64
-    node: u64
-    pos: u64
-    flags: u64
-static vnodes: array<VNode, 256>
-static fdescs: array<FileDesc, 64>
-static vnode_count: u64=0
-fn vfs_init():
-    for i in 0..256: vnodes[i].used=0
-    for i in 0..64: fdescs[i].used=0
-    let root=vfs_create("/",1)
-fn vfs_create(name: string, is_dir: u64) -> u64:
-    if vnode_count>=256: return 0
-    let n=&vnodes[vnode_count]
-    n.used=1; n.is_dir=is_dir; n.size=0; n.name=name
-    if is_dir==0: n.data=mm_alloc_page()
-    vnode_count=vnode_count+1
-    return vnode_count-1
-fn vfs_lookup(name: string) -> i64:
-    for i in 0..vnode_count:
-        if vnodes[i].used==1 and str_eq(vnodes[i].name,name): return i as i64
-    return -1
-fn vfs_open(path: ptr<u8>, flags: u64) -> i64:
-    let name=path as string
-    let idx=vfs_lookup(name)
-    if idx<0: idx=vfs_create(name,0) as i64
-    for f in 0..64:
-        if fdescs[f].used==0:
-            fdescs[f].used=1; fdescs[f].node=idx as u64; fdescs[f].pos=0; fdescs[f].flags=flags
-            return f as i64
-    return -24
-fn vfs_read(fd: i64, buf: ptr<u8>, len: u64) -> i64:
-    if fd<0 or fd>=64: return -9
-    if fdescs[fd as u64].used==0: return -9
-    let n=&vnodes[fdescs[fd as u64].node]
-    if n.is_dir==1: return -21
-    let pos=fdescs[fd as u64].pos
+// Ramfs backend: 16x4KiB chunk table per file (64KiB max); dirs via INode.parent.
+static RAMFS_MAX: u64=65536
+fn ramfs_mknod(idx: u64):
+    let ct=kalloc(128)
+    if ct==0: panic("ramfs: no chunk table")
+    memset(ct as ptr<u8>,0,128)
+    inodes[idx].priv=ct
+fn ramfs_chunk(idx: u64, c: u64, alloc: u64) -> u64:
+    let n=&inodes[idx]
+    let t=n.priv as ptr<u64>
+    if t[c]!=0: return t[c]
+    if alloc==0: return 0
+    let p=mm_alloc_page()
+    if p==0: return 0
+    memset(p as ptr<u8>,0,4096)
+    t[c]=p
+    return p
+fn ramfs_read(idx: u64, pos: u64, buf: ptr<u8>, len: u64) -> i64:
+    let n=&inodes[idx]
+    if pos>=n.size: return 0
+    if pos+len>n.size: len=n.size-pos
     let mut r: u64=0
-    let src=n.data as ptr<u8>
-    while pos+r<n.size and r<len:
-        buf[r]=src[pos+r]; r=r+1
-    fdescs[fd as u64].pos=pos+r
+    while r<len:
+        let off=pos+r
+        let c=off/4096
+        let co=off%4096
+        let mut n2=4096-co
+        if n2>len-r: n2=len-r
+        let p=ramfs_chunk(idx,c,0)
+        if p==0:
+            for i in 0..n2: buf[r+i]=0
+        else:
+            let src=p as ptr<u8>
+            for i in 0..n2: buf[r+i]=src[co+i]
+        r=r+n2
     return r as i64
-fn vfs_write(fd: i64, buf: ptr<u8>, len: u64) -> i64:
-    if fd<0 or fd>=64: return -9
-    if fdescs[fd as u64].used==0: return -9
-    let n=&vnodes[fdescs[fd as u64].node]
-    if n.is_dir==1: return -21
-    let pos=fdescs[fd as u64].pos
-    if pos+len>4096: return -28
-    let dst=n.data as ptr<u8>
-    for i in 0..len: dst[pos+i]=buf[i]
-    fdescs[fd as u64].pos=pos+len
-    if pos+len>n.size: n.size=pos+len
-    return len as i64
-fn vfs_close(fd: i64) -> i64:
-    if fd<0 or fd>=64: return -9
-    fdescs[fd as u64].used=0; return 0
+fn ramfs_write(idx: u64, pos: u64, buf: ptr<u8>, len: u64) -> i64:
+    let n=&inodes[idx]
+    if pos+len>RAMFS_MAX: return -28
+    let mut r: u64=0
+    while r<len:
+        let off=pos+r
+        let c=off/4096
+        let co=off%4096
+        let mut n2=4096-co
+        if n2>len-r: n2=len-r
+        let p=ramfs_chunk(idx,c,1)
+        if p==0: return -12
+        let dst=p as ptr<u8>
+        for i in 0..n2: dst[co+i]=buf[r+i]
+        r=r+n2
+    if pos+r>n.size: n.size=pos+r
+    return r as i64
