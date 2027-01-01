@@ -1,0 +1,247 @@
+// templates/net/wifi.lowl.tmpl -- no tokens
+// Native 802.11 MAC (cfg80211/mac80211-shaped): scan/auth/assoc, mgmt frame
+// build/parse, EAPOL 4-way state with genetic_cipher hooks, 802.11<->802.3
+// translation. Radios attach via driver-plane adapter shim or virtio-net
+// Ethernet passthrough (QEMU lane). Firmware radios (iwlwifi/ath11k class)
+// sit behind WifiDriver on the roadmap.
+static WIFI_IDLE: u64=0
+static WIFI_SCAN: u64=1
+static WIFI_AUTH: u64=2
+static WIFI_ASSOC: u64=3
+static WIFI_RSNA: u64=4
+static WIFI_RUN: u64=5
+static wifi_state: u64=0
+static wifi_mode: u64=0
+static wifi_shim: u64=0
+static wifi_drv_id: u64=0
+static wifi_ifidx: u64=0
+static wifi_mac: u64=0
+static wifi_bssid: u64=0
+static wifi_ssid: string
+static wifi_key: string
+static wifi_seq: u64=0
+static wifi_eapol_m: u64=0
+static wifi_snonce: u64=0
+static wifi_irq_hits: u64=0
+struct WifiBss:
+    used: u64
+    bssid: u64
+    chan: u64
+    rssi: u64
+    sec: u64
+    ssid: string
+static wifi_bss: array<WifiBss, 16>
+static wifi_bss_count: u64=0
+static wifi_frame: array<u8, 2048>
+fn wifi_mac_write(buf: ptr<u8>, off: u64, mac: u64):
+    for i in 0..6: buf[off+i]=((mac>>(i*8))&0xFF) as u8
+fn wifi_mac_read(buf: ptr<u8>, off: u64) -> u64:
+    let mut m: u64=0
+    for i in 0..6: m=m|((buf[off+i] as u64)<<(i*8))
+    return m
+fn wifi_hdr(subtype: u64, a1: u64, a2: u64, a3: u64) -> u64:
+    let b=&wifi_frame[0]
+    for i in 0..64: b[i]=0
+    b[0]=(subtype<<4) as u8
+    b[1]=0
+    wifi_mac_write(b,4,a1)
+    wifi_mac_write(b,10,a2)
+    wifi_mac_write(b,16,a3)
+    wifi_seq=(wifi_seq+1)&0xFFF
+    let sp=(&wifi_frame[22]) as ptr<u16>
+    sp[0]=(wifi_seq<<4) as u16
+    return 24
+fn wifi_ie_ssid(off: u64) -> u64:
+    let b=&wifi_frame[0]
+    let l=str_len(wifi_ssid)
+    b[off]=0
+    b[off+1]=l as u8
+    for i in 0..l: b[off+2+i]=wifi_ssid[i] as u8
+    return off+2+l
+fn wifi_ie_rates(off: u64) -> u64:
+    let b=&wifi_frame[0]
+    b[off]=1; b[off+1]=4
+    b[off+2]=0x82; b[off+3]=0x84; b[off+4]=0x8B; b[off+5]=0x96
+    return off+6
+fn wifi_send_mgmt(len: u64) -> i64:
+    if wifi_mode==1: return drv_call(wifi_shim,4,&wifi_frame[0] as u64,len,0)
+    if wifi_mode==2: return virtio_net_send(&wifi_frame[0],len)
+    return -19
+fn wifi_probe_req():
+    let mut off=wifi_hdr(4,0xFFFFFFFFFFFF,wifi_mac,0xFFFFFFFFFFFF)
+    off=wifi_ie_ssid(off)
+    off=wifi_ie_rates(off)
+    let mut r=wifi_send_mgmt(off)
+fn wifi_auth_req():
+    let mut off=wifi_hdr(11,wifi_bssid,wifi_mac,wifi_bssid)
+    let b=&wifi_frame[0]
+    b[off]=0; b[off+1]=0
+    b[off+2]=1; b[off+3]=0
+    b[off+4]=0; b[off+5]=0
+    let mut r=wifi_send_mgmt(off+6)
+    wifi_state=WIFI_AUTH
+fn wifi_assoc_req():
+    let mut off=wifi_hdr(0,wifi_bssid,wifi_mac,wifi_bssid)
+    let b=&wifi_frame[0]
+    b[off]=0x31; b[off+1]=0x04
+    b[off+2]=10; b[off+3]=0
+    off=off+4
+    off=wifi_ie_ssid(off)
+    off=wifi_ie_rates(off)
+    let mut r=wifi_send_mgmt(off)
+    wifi_state=WIFI_ASSOC
+fn wifi_bss_add(bssid: u64, ssid_ptr: ptr<u8>, ssid_len: u64, chan: u64, rssi: u64, sec: u64):
+    for i in 0..wifi_bss_count:
+        if wifi_bss[i].bssid==bssid: return
+    if wifi_bss_count>=16: return
+    let s=&wifi_bss[wifi_bss_count]
+    s.used=1; s.bssid=bssid; s.chan=chan; s.rssi=rssi; s.sec=sec
+    s.ssid=path_last_name(ssid_ptr as string,0,ssid_len)
+    wifi_bss_count=wifi_bss_count+1
+    kprint("[wifi] bss "); kprint(s.ssid); kprint(" ch="); kprint_dec(chan); kprint("\n")
+fn wifi_parse_mgmt(buf: ptr<u8>, len: u64):
+    if len<24: return
+    let sub=(buf[0] as u64)>>4
+    let a2=wifi_mac_read(buf,10)
+    if sub==5 or sub==8:
+        if len<36: return
+        let mut off: u64=36
+        let mut sl: u64=0
+        let mut sp: u64=0
+        let mut chan: u64=0
+        let mut sec: u64=0
+        while off+2<=len:
+            let id=buf[off] as u64
+            let l=buf[off+1] as u64
+            if off+2+l>len: break
+            if id==0:
+                sp=off+2
+                sl=l
+            if id==3: chan=buf[off+2] as u64
+            if id==48: sec=1
+            off=off+2+l
+        if sl>0: wifi_bss_add(a2,(buf as u64+sp) as ptr<u8>,sl,chan,0,sec)
+        if wifi_state==WIFI_SCAN and str_eq(wifi_ssid,path_last_name((buf as u64+sp) as string,0,sl)):
+            wifi_bssid=a2
+            wifi_auth_req()
+    elif sub==11:
+        if len<30: return
+        let status=((buf[28] as u64))|((buf[29] as u64)<<8)
+        if status==0 and wifi_state==WIFI_AUTH: wifi_assoc_req()
+    elif sub==1:
+        if len<30: return
+        let status=((buf[28] as u64))|((buf[29] as u64)<<8)
+        if status==0 and wifi_state==WIFI_ASSOC:
+            if str_len(wifi_key)==0:
+                wifi_state=WIFI_RUN
+                kprint("[wifi] associated (open)\n")
+            else:
+                wifi_state=WIFI_RSNA
+                wifi_eapol_m=1
+                kprint("[wifi] RSNA: awaiting M1\n")
+    elif sub==12:
+        if wifi_state==WIFI_RUN or wifi_state==WIFI_RSNA:
+            wifi_state=WIFI_IDLE
+            kprint("[wifi] deauth\n")
+fn wifi_crypto_mic(buf: ptr<u8>, len: u64) -> i64:
+    // genetic_cipher bridge: HMAC-SHA-384 MIC + PRF-384 PTK derivation (gcgen)
+    let p=proc_ptrs[current]
+    if cap_check(p.caps,CAP_CRYPTO_USE)==false: return -13
+    return -38
+fn wifi_eapol_handle(buf: ptr<u8>, len: u64):
+    if len<99: return
+    wifi_snonce=rdtsc64()
+    if wifi_eapol_m==1:
+        wifi_eapol_m=2
+        let r=wifi_crypto_mic(buf,len)
+        if r<0: kprint("[wifi] M2 pending gcgen MIC/PRF (crypto.use)\n")
+    elif wifi_eapol_m==2:
+        wifi_eapol_m=4
+        let r=wifi_crypto_mic(buf,len)
+        if r>=0:
+            wifi_state=WIFI_RUN
+            kprint("[wifi] RSNA complete\n")
+fn wifi_rx_frame(buf: ptr<u8>, len: u64):
+    if len<24: return
+    let ftype=(buf[0] as u64)&0xC
+    if ftype==0: wifi_parse_mgmt(buf,len)
+    elif ftype==8:
+        if len>32 and buf[24]==0xAA and buf[25]==0xAA and buf[26]==3:
+            if buf[30]==0x88 and buf[31]==0x8E:
+                wifi_eapol_handle((buf as u64+32) as ptr<u8>,len-32)
+            else:
+                net_rx_frame((buf as u64+24) as ptr<u8>,len-24,wifi_ifidx)
+fn wifi_rx_poll():
+    if wifi_mode==0: return
+    if wifi_mode==1:
+        let n=drv_call(wifi_shim,3,&wifi_frame[0] as u64,2048,0)
+        if n>0: wifi_rx_frame(&wifi_frame[0],n as u64)
+fn wifi_data_xmit(eth: ptr<u8>, len: u64) -> i64:
+    if wifi_state!=WIFI_RUN: return -19
+    if wifi_mode==2: return virtio_net_send(eth,len)
+    let b=&wifi_frame[0]
+    b[0]=0x08; b[1]=0x01
+    wifi_mac_write(b,4,wifi_bssid)
+    wifi_mac_write(b,10,wifi_mac)
+    wifi_mac_write(b,16,wifi_mac_read(eth,0))
+    wifi_seq=(wifi_seq+1)&0xFFF
+    let sp=(&wifi_frame[22]) as ptr<u16>
+    sp[0]=(wifi_seq<<4) as u16
+    b[24]=0xAA; b[25]=0xAA; b[26]=3; b[27]=0; b[28]=0; b[29]=0
+    let n=len-12
+    for i in 0..n: b[30+i]=eth[12+i]
+    return wifi_send_mgmt(30+n)
+fn wifi_irq():
+    wifi_irq_hits=wifi_irq_hits+1
+    wifi_rx_poll()
+fn wifi_sys(cmd: u64, a1: u64, a2: u64) -> i64:
+    let p=proc_ptrs[current]
+    if cap_check(p.caps,CAP_NET_CLIENT)==false and cap_check(p.caps,CAP_NET_SERVER)==false: return -13
+    if cmd==1:
+        wifi_state=WIFI_SCAN
+        wifi_probe_req()
+        return wifi_bss_count as i64
+    if cmd==2:
+        wifi_ssid=a1 as string
+        if a2!=0: wifi_key=a2 as string
+        wifi_state=WIFI_SCAN
+        wifi_probe_req()
+        return 0
+    if cmd==3: return wifi_state as i64
+    if cmd==4:
+        let mut off=wifi_hdr(12,wifi_bssid,wifi_mac,wifi_bssid)
+        let b=&wifi_frame[0]
+        b[off]=7; b[off+1]=0
+        let mut r=wifi_send_mgmt(off+2)
+        wifi_state=WIFI_IDLE
+        return 0
+    return -22
+fn wifi_init():
+    wifi_ssid=""
+    wifi_key=""
+    if wifi_shim!=0:
+        wifi_mode=1
+    elif virtio_net_ready==1:
+        wifi_mode=2
+        kprint("[wifi] virtio eth passthrough (bring-up lane)\n")
+    else:
+        kprint("[wifi] no radio; adapter or virtio-net required\n")
+        return
+    wifi_mac=0x02574F4C4F57
+    wifi_ifidx=netif_register(3,wifi_mac,wifi_drv_id)
+    kprint("[wifi] mac layer up\n")
+class WifiDriver extends DeviceDriver:
+    private: shim: u64
+    public:
+        fn new(shim: u64) -> WifiDriver: this.shim=shim; wifi_shim=shim; return this
+        override fn probe() -> u64:
+            if wifi_mode!=0: return DRV_OK
+            return 1
+        override fn start() -> u64: return DRV_OK
+        override fn stop(): wifi_state=WIFI_IDLE
+        override fn read(buf: ptr<u8>, len: u64) -> i64:
+            return drv_call(this.shim,3,buf as u64,len,0)
+        override fn write(buf: ptr<u8>, len: u64) -> i64:
+            return wifi_data_xmit(buf,len)
+        override fn control(cmd: u64, arg: u64) -> i64:
+            return wifi_sys(cmd,arg,0)
