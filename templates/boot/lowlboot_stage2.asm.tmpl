@@ -1,0 +1,95 @@
+; lowlboot stage 2 -- E820 collection, A20, loads the LOWL flat kernel image
+; and hands off exactly as BIOS would (DL=boot drive, image at 0x7C00).
+; tokens: @@KERNEL_SECTORS@@, @@KERNEL_LBA@@, @@STAGE2_SECTORS@@
+; Handoff contract: the lowlc `-f flat` boot sector is fully preloaded at
+; 0x7C00 with a valid DL; E820 table at 0x9000, count at 0x8FF0.
+bits 16
+org 0x8000
+stage2:
+    dw 0x4C42
+    mov [boot_drv2],dl
+    ; ---- E820 -> 0x9000 ----
+    xor ebx,ebx
+    mov di,0x9000
+    xor bp,bp
+.e820:
+    mov eax,0xE820
+    mov edx,0x534D4150
+    mov ecx,24
+    mov dword [di+20],1
+    int 0x15
+    jc .e820_done
+    add di,24
+    inc bp
+    test ebx,ebx
+    jnz .e820
+.e820_done:
+    mov [0x8FF0],bp
+    ; ---- A20: fast gate + KBC fallback ----
+    in al,0x92
+    or al,2
+    out 0x92,al
+    call a20_wait
+    ; ---- load kernel image to 0x10000 in 64K-safe chunks ----
+    mov word [k_lba],@@KERNEL_LBA@@
+    mov word [k_seg],0x1000
+    mov word [k_left],@@KERNEL_SECTORS@@
+.load:
+    cmp word [k_left],0
+    je .copy
+    mov ax,128
+    cmp ax,[k_left]
+    jbe .n
+    mov ax,[k_left]
+.n: mov [dap2+2],ax
+    mov word [dap2+4],0
+    mov ax,[k_seg]
+    mov [dap2+6],ax
+    mov eax,[k_lba]
+    mov [dap2+8],eax
+    mov si,dap2
+    mov dl,[boot_drv2]
+    mov ah,0x42
+    int 0x13
+    jc .err
+    mov ax,[dap2+2]
+    sub [k_left],ax
+    add [k_lba],ax
+    add word [k_seg],0x1000
+    jmp .load
+    ; ---- relocate 0x10000 -> 0x7C00 (real-mode copy) ----
+.copy:
+    push ds
+    mov ax,0x1000
+    mov ds,ax
+    xor si,si
+    mov ax,0
+    mov es,ax
+    mov di,0x7C00
+    mov cx,(@@KERNEL_SECTORS@@*512)/2
+    cld
+    rep movsw
+    pop ds
+    mov dl,[boot_drv2]
+    jmp 0x0000:0x7C00
+.err:
+    mov ah,0x0E
+    mov al,'K'
+    int 0x10
+.h: hlt
+    jmp .h
+a20_wait:
+    mov cx,0xFFFF
+.w: loop .w
+    ret
+align 4
+dap2:
+    db 0x10,0
+    dw 0
+    dw 0,0
+    dq 0
+k_lba: dw 0
+k_seg: dw 0
+k_left: dw 0
+boot_drv2: db 0
+times (@@STAGE2_SECTORS@@*512)-($-$$) db 0
