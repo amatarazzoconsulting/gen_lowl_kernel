@@ -1,0 +1,104 @@
+// templates/drivers/xhci.lowl.tmpl -- no tokens
+// tier: controller bring-up + ring primitives real; device enumeration and
+// class drivers pending. bt USB transport hooks return -38 until then.
+static xhci_bar: u64=0
+static xhci_op: u64=0
+static xhci_dcbaa: u64=0
+static xhci_erst: u64=0
+static xhci_evt: u64=0
+static xhci_cmd: u64=0
+static xhci_scratch: u64=0
+static xhci_ready: u64=0
+static xhci_cmd_enq: u64=0
+static xhci_evt_deq: u64=0
+static xhci_pcs: u64=1
+static xhci_irq_hits: u64=0
+fn xhci_op_rd(off: u64) -> u64: return pcie_mmio_rd32(xhci_op+off)
+fn xhci_op_wr(off: u64, val: u64): pcie_mmio_wr32(xhci_op+off,val)
+fn xhci_rt_wr(off: u64, val: u64):
+    let rt=xhci_bar+((pcie_mmio_rd32(xhci_bar+0x14)>>5)<<10)
+    pcie_mmio_wr32(rt+off,val)
+fn xhci_db(slot: u64, ep: u64, val: u64):
+    pcie_mmio_wr32(xhci_bar+pcie_mmio_rd32(xhci_bar+0x18)+(slot*4),val)
+fn xhci_trb(p: u64, param: u64, status: u64, ctrl: u64):
+    let t=p as ptr<u64>
+    t[0]=param
+    let d=(p+8) as ptr<u32>
+    d[0]=status as u32
+    d[1]=((ctrl<<10)|xhci_pcs) as u32
+fn xhci_init():
+    let idx=pcie_find(0x0C0330)
+    if idx<0:
+        kprint("[xhci] no controller\n")
+        return
+    pcie_enable(idx as u64)
+    xhci_bar=pcie_bar_n(idx as u64,0)
+    let caplen=pcie_mmio_rd32(xhci_bar)&0xFF
+    xhci_op=xhci_bar+caplen
+    xhci_op_wr(0,0x2)
+    let mut guard: u64=0
+    while (xhci_op_rd(4)&(1<<11))!=0:
+        guard=guard+1
+        if guard>1000000: return
+    while (xhci_op_rd(4)&1)==0:
+        guard=guard+1
+        if guard>2000000: return
+    let slots=(pcie_mmio_rd32(xhci_bar+4)&0xFF)
+    xhci_dcbaa=dma_alloc_pages(1)
+    xhci_scratch=dma_alloc_pages(8)
+    xhci_evt=dma_alloc_pages(1)
+    xhci_erst=dma_alloc_pages(1)
+    xhci_cmd=dma_alloc_pages(1)
+    if xhci_dcbaa==0 or xhci_evt==0 or xhci_cmd==0: panic("xhci: DMA alloc")
+    let sp=xhci_scratch as ptr<u64>
+    let da=xhci_dcbaa as ptr<u64>
+    for i in 0..8: da[i]=xhci_scratch+i*4096
+    xhci_op_wr(0x30,xhci_dcbaa&0xFFFFFFFF)
+    xhci_op_wr(0x34,xhci_dcbaa>>32)
+    let er=xhci_erst as ptr<u64>
+    er[0]=xhci_evt
+    er[1]=64
+    xhci_rt_wr(0x28,xhci_erst&0xFFFFFFFF)
+    xhci_rt_wr(0x2C,xhci_erst>>32)
+    xhci_rt_wr(0x30,1)
+    xhci_rt_wr(0x38,xhci_evt&0xFFFFFFFF)
+    xhci_rt_wr(0x3C,xhci_evt>>32)
+    xhci_op_wr(0x18,xhci_cmd&0xFFFFFFFF|xhci_pcs)
+    xhci_op_wr(0x1C,xhci_cmd>>32)
+    xhci_op_wr(0,0x5)
+    xhci_ready=1
+    kprint("[xhci] run; slots="); kprint_dec(slots); kprint("\n")
+fn xhci_cmd_enable_slot() -> i64:
+    if xhci_ready==0: return -19
+    xhci_trb(xhci_cmd+xhci_cmd_enq,0,0,(9<<10)|1)
+    xhci_cmd_enq=xhci_cmd_enq+16
+    xhci_db(0,0,1)
+    return 0
+fn xhci_port_reset(port: u64):
+    let off=0x400+port*0x10
+    let v=xhci_op_rd(off)
+    xhci_op_wr(off,(v&0xFEF0)|0x10)
+fn xhci_irq():
+    xhci_irq_hits=xhci_irq_hits+1
+    let t=(xhci_evt+xhci_evt_deq+8) as ptr<u32>
+    let ctrl=t[1] as u64
+    if (ctrl&1)==xhci_pcs:
+        xhci_evt_deq=xhci_evt_deq+16
+        if xhci_evt_deq>=64*16:
+            xhci_evt_deq=0
+            xhci_pcs=1-xhci_pcs
+        xhci_rt_wr(0x38,(xhci_evt+xhci_evt_deq)&0xFFFFFFFF)
+        xhci_rt_wr(0x3C,(xhci_evt+xhci_evt_deq)>>32)
+class XhciDriver extends DeviceDriver:
+    public:
+        fn new() -> XhciDriver: return this
+        override fn probe() -> u64:
+            if xhci_ready==1: return DRV_OK
+            return 1
+        override fn start() -> u64: return DRV_OK
+        override fn stop(): xhci_ready=0
+        override fn read(buf: ptr<u8>, len: u64) -> i64: return DRV_ENOSYS
+        override fn write(buf: ptr<u8>, len: u64) -> i64: return DRV_ENOSYS
+        override fn control(cmd: u64, arg: u64) -> i64:
+            if cmd==1: xhci_port_reset(arg); return 0
+            return DRV_ENOSYS
