@@ -1,0 +1,261 @@
+// templates/fs/vfs.lowl.tmpl -- no tokens
+// Linux-style file-object architecture: every open file is a FileObj over an
+// INode; file_operations is a kind-tagged dispatch table (static class vtables
+// are a lowlc roadmap item). Backends: ramfs, devfs, pipe, unix sockets.
+static VK_FILE: u64=1
+static VK_DIR: u64=2
+static VK_DEV: u64=3
+static VK_PIPE: u64=4
+static VK_SOCK: u64=5
+struct INode:
+    used: u64
+    kind: u64
+    size: u64
+    uid: u64
+    flags: u64
+    priv: u64
+    parent: u64
+    refs: u64
+    name: string
+struct FileObj:
+    used: u64
+    node: u64
+    pos: u64
+    flags: u64
+static inodes: array<INode, 256>
+static files: array<FileObj, 64>
+static inode_count: u64=0
+fn vnode_alloc(kind: u64, name: string, parent: u64) -> u64:
+    if inode_count>=256: return 0
+    let n=&inodes[inode_count]
+    n.used=1; n.kind=kind; n.size=0; n.uid=0; n.flags=0
+    n.priv=0; n.parent=parent; n.refs=0; n.name=name
+    if kind==VK_FILE: ramfs_mknod(inode_count)
+    inode_count=inode_count+1
+    return inode_count
+fn seg_match(name: string, path: string, a: u64, b: u64) -> bool:
+    if str_len(name)!=b-a: return false
+    for i in a..b:
+        if name[i-a]!=path[i]: return false
+    return true
+fn vfs_child(parent: u64, path: string, a: u64, b: u64) -> i64:
+    for i in 0..inode_count:
+        if inodes[i].used==1 and inodes[i].parent==parent and seg_match(inodes[i].name,path,a,b):
+            return i as i64
+    return -1
+static name_pool: array<u8, 4096>
+static name_pool_off: u64=0
+fn path_last_name(path: string, a: u64, b: u64) -> string:
+    let start=name_pool_off
+    for i in a..b:
+        name_pool[name_pool_off]=path[i] as u8
+        name_pool_off=name_pool_off+1
+    name_pool[name_pool_off]=0
+    name_pool_off=name_pool_off+1
+    return (&name_pool[start]) as string
+fn vfs_resolve(path: string, create_kind: u64) -> i64:
+    let lp=str_len(path)
+    if lp==0 or (path[0] as u8)!=47: return -2
+    if lp==1: return 0
+    let mut cur: u64=0
+    let mut i: u64=1
+    while i<lp:
+        let mut j=i
+        while j<lp and (path[j] as u8)!=47: j=j+1
+        if j==i:
+            i=i+1
+        else:
+            let c=vfs_child(cur,path,i,j)
+            if c<0:
+                if create_kind!=0 and j==lp:
+                    let leaf=path_last_name(path,i,j)
+                    let n=vnode_alloc(create_kind,leaf,cur)
+                    if n==0: return -24
+                    return (n-1) as i64
+                return -2
+            if j<lp and inodes[c as u64].kind!=VK_DIR: return -20
+            cur=c as u64
+            i=j+1
+    return cur as i64
+fn vfs_init():
+    for i in 0..256: inodes[i].used=0
+    for i in 0..64: files[i].used=0
+    let mut root=vnode_alloc(VK_DIR,"/",0)
+fn vfs_create(name: string, is_dir: u64) -> u64:
+    let mut kind=VK_FILE
+    if is_dir==1: kind=VK_DIR
+    let r=vfs_resolve(name,kind)
+    if r<0: return 0
+    return (r as u64)+1
+fn vfs_lookup(name: string) -> i64: return vfs_resolve(name,0)
+fn fd_alloc(node: u64, flags: u64) -> i64:
+    for f in 0..64:
+        if files[f].used==0:
+            files[f].used=1; files[f].node=node; files[f].pos=0; files[f].flags=flags
+            inodes[node].refs=inodes[node].refs+1
+            return f as i64
+    return -24
+fn vfs_open(path: ptr<u8>, flags: u64) -> i64:
+    let name=path as string
+    let mut idx=vfs_resolve(name,0)
+    if idx<0:
+        if (flags&0x40)==0: return -2
+        idx=vfs_resolve(name,VK_FILE)
+        if idx<0: return idx
+    let n=&inodes[idx as u64]
+    if n.kind==VK_SOCK: return ux_fd_open(n.priv,flags)
+    return fd_alloc(idx as u64,flags)
+fn vfs_read(fd: i64, buf: ptr<u8>, len: u64) -> i64:
+    if fd<0 or fd>=64: return -9
+    let f=&files[fd as u64]
+    if f.used==0: return -9
+    let n=&inodes[f.node]
+    switch n.kind:
+        case 1:
+            let r=ramfs_read(f.node,f.pos,buf,len)
+            if r>0: f.pos=f.pos+(r as u64)
+            return r
+        case 2: return -21
+        case 3:
+            if (n.priv&0x80000000)!=0:
+                let r=block_stream_read(n.priv&0x7FFFFFFF,f.pos,buf,len)
+                if r>0: f.pos=f.pos+(r as u64)
+                return r
+            return driver_read(n.priv,buf,len)
+        case 4: return pipe_read(n.priv,buf,len,f.flags)
+        case 5: return ux_recv(n.priv,buf,len,f.flags)
+        default: return -22
+fn vfs_write(fd: i64, buf: ptr<u8>, len: u64) -> i64:
+    if fd<0 or fd>=64: return -9
+    let f=&files[fd as u64]
+    if f.used==0: return -9
+    let n=&inodes[f.node]
+    switch n.kind:
+        case 1:
+            let r=ramfs_write(f.node,f.pos,buf,len)
+            if r>0: f.pos=f.pos+(r as u64)
+            return r
+        case 2: return -21
+        case 3:
+            if (n.priv&0x80000000)!=0:
+                let r=block_stream_write(n.priv&0x7FFFFFFF,f.pos,buf,len)
+                if r>0: f.pos=f.pos+(r as u64)
+                return r
+            return driver_write(n.priv,buf,len)
+        case 4: return pipe_write(n.priv,buf,len,f.flags)
+        case 5: return ux_send(n.priv,buf,len,f.flags)
+        default: return -22
+fn vfs_close(fd: i64) -> i64:
+    if fd<0 or fd>=64: return -9
+    let f=&files[fd as u64]
+    if f.used==0: return -9
+    let n=&inodes[f.node]
+    if n.kind==VK_SOCK: ux_close(n.priv)
+    if n.kind==VK_PIPE: pipe_close(n.priv,f.flags)
+    if n.refs>0: n.refs=n.refs-1
+    f.used=0
+    return 0
+fn vfs_lseek(fd: i64, off: i64, whence: u64) -> i64:
+    if fd<0 or fd>=64: return -9
+    let f=&files[fd as u64]
+    if f.used==0: return -9
+    let n=&inodes[f.node]
+    if whence==0: f.pos=off as u64
+    elif whence==1: f.pos=(f.pos as i64+off) as u64
+    elif whence==2: f.pos=(n.size as i64+off) as u64
+    else: return -22
+    return f.pos as i64
+fn stat_fill(idx: u64, out: ptr<u8>):
+    let n=&inodes[idx]
+    let o=out as ptr<u64>
+    for i in 0..18: o[i]=0
+    o[1]=idx+1
+    o[2]=1
+    let m=(out+24) as ptr<u32>
+    switch n.kind:
+        case 1: m[0]=0x81A4
+        case 2: m[0]=0x41ED
+        case 3: m[0]=0x21B6
+        case 4: m[0]=0x1180
+        case 5: m[0]=0xC1FF
+        default: m[0]=0x8000
+    let u=(out+28) as ptr<u32>
+    u[0]=n.uid as u32
+    o[6]=n.size
+    o[7]=4096
+    o[8]=(n.size+511)/512
+fn vfs_stat(path: ptr<u8>, out: ptr<u8>) -> i64:
+    let idx=vfs_resolve(path as string,0)
+    if idx<0: return idx
+    stat_fill(idx as u64,out)
+    return 0
+fn vfs_fstat(fd: i64, out: ptr<u8>) -> i64:
+    if fd<0 or fd>=64: return -9
+    if files[fd as u64].used==0: return -9
+    stat_fill(files[fd as u64].node,out)
+    return 0
+fn dt_type(kind: u64) -> u8:
+    if kind==VK_DIR: return 4
+    if kind==VK_DEV: return 2
+    if kind==VK_PIPE: return 1
+    if kind==VK_SOCK: return 12
+    return 8
+fn vfs_getdents64(fd: i64, buf: ptr<u8>, len: u64) -> i64:
+    if fd<0 or fd>=64: return -9
+    let f=&files[fd as u64]
+    if f.used==0: return -9
+    if inodes[f.node].kind!=VK_DIR: return -20
+    let mut written: u64=0
+    let mut i=f.pos
+    while i<inode_count:
+        if inodes[i].used==1 and inodes[i].parent==f.node and i!=f.node:
+            let nl=str_len(inodes[i].name)
+            let reclen=(19+nl+1+7)&~7
+            if written+reclen>len: break
+            let rec=(buf as u64+written) as ptr<u64>
+            rec[0]=i+1
+            rec[1]=i+1
+            let rl=(buf as u64+written+16) as ptr<u16>
+            rl[0]=reclen as u16
+            buf[written+18]=dt_type(inodes[i].kind)
+            for c in 0..nl: buf[written+19+c]=inodes[i].name[c] as u8
+            buf[written+19+nl]=0
+            written=written+reclen
+        i=i+1
+    f.pos=i
+    return written as i64
+fn vfs_ioctl(fd: i64, cmd: u64, arg: u64) -> i64:
+    if fd<0 or fd>=64: return -9
+    let f=&files[fd as u64]
+    if f.used==0: return -9
+    let n=&inodes[f.node]
+    if cmd==0x541B:
+        let mut c: u64=0
+        if n.kind==VK_PIPE: c=pipe_cnt(n.priv)
+        if n.kind==VK_SOCK: c=ux_cnt(n.priv)
+        let out=arg as ptr<u64>
+        out[0]=c
+        return 0
+    if n.kind==VK_DEV: return driver_control(n.priv,cmd,arg)
+    return -25
+fn vfs_dup(fd: i64) -> i64:
+    if fd<0 or fd>=64: return -9
+    let f=&files[fd as u64]
+    if f.used==0: return -9
+    let n=fd_alloc(f.node,f.flags)
+    if n>=0: files[n as u64].pos=f.pos
+    return n
+fn vfs_pipe(fds: ptr<u64>, flags: u64) -> i64:
+    let p=pipe_create()
+    if p==0xFFFFFFFFFFFFFFFF: return -12
+    let ri=vnode_alloc(VK_PIPE,"[pipe]",0)
+    let wi=vnode_alloc(VK_PIPE,"[pipe]",0)
+    if ri==0 or wi==0: return -24
+    inodes[ri-1].priv=p
+    inodes[wi-1].priv=p
+    let r=fd_alloc(ri-1,flags)
+    let w=fd_alloc(wi-1,flags|1)
+    if r<0 or w<0: return -24
+    fds[0]=r as u64
+    fds[1]=w as u64
+    return 0
