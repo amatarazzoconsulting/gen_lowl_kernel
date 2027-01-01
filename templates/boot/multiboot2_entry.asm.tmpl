@@ -1,0 +1,121 @@
+; Multiboot2 i386 entry shim for an ELF64 x86-64 kernel.
+; GRUB enters in 32-bit protected mode. This shim builds a 4 GiB identity map,
+; enables long mode, then calls the LOWL kernel_main using the SysV AMD64 ABI.
+
+section .multiboot progbits alloc noexec nowrite align=8
+align 8
+mb2_header:
+    dd 0xE85250D6                 ; Multiboot2 header magic
+    dd 0                          ; architecture: i386 protected mode
+    dd mb2_header_end - mb2_header
+    dd -(0xE85250D6 + 0 + (mb2_header_end - mb2_header))
+    ; Required end tag.
+    dw 0
+    dw 0
+    dd 8
+mb2_header_end:
+
+section .text.boot progbits alloc exec nowrite align=16
+bits 32
+global mb2_entry
+mb2_entry:
+    cli
+    mov [mb2_magic], eax
+    mov [mb2_info], ebx
+    mov esp, boot_stack_top
+    xor ebp, ebp
+
+    ; PML4[0] -> PDPT; four PDPT entries map physical 0..4 GiB.
+    mov eax, boot_pdpt
+    or eax, 0x03
+    mov [boot_pml4], eax
+    mov dword [boot_pml4 + 4], 0
+    mov eax, boot_pd
+    or eax, 0x03
+    mov [boot_pdpt], eax
+    mov dword [boot_pdpt + 4], 0
+    mov eax, boot_pd + 4096
+    or eax, 0x03
+    mov [boot_pdpt + 8], eax
+    mov dword [boot_pdpt + 12], 0
+    mov eax, boot_pd + 8192
+    or eax, 0x03
+    mov [boot_pdpt + 16], eax
+    mov dword [boot_pdpt + 20], 0
+    mov eax, boot_pd + 12288
+    or eax, 0x03
+    mov [boot_pdpt + 24], eax
+    mov dword [boot_pdpt + 28], 0
+
+    ; Map physical 0..4 GiB with 2048 2 MiB identity pages.
+    mov edi, boot_pd
+    xor ebx, ebx
+    mov ecx, 2048
+.map_2m:
+    mov eax, ebx
+    or eax, 0x83
+    mov [edi], eax
+    mov dword [edi + 4], 0
+    add ebx, 0x200000
+    add edi, 8
+    loop .map_2m
+
+    ; Enable PAE and 2 MiB pages, load CR3, then enable EFER.LME.
+    mov eax, cr4
+    or eax, (1 << 5) | (1 << 4)
+    mov cr4, eax
+    mov eax, boot_pml4
+    mov cr3, eax
+    mov ecx, 0xC0000080
+    rdmsr
+    or eax, 1 << 8
+    wrmsr
+    lgdt [gdt64_pointer]
+    mov eax, cr0
+    or eax, (1 << 31) | 1
+    mov cr0, eax
+    jmp 0x08:mb2_long_mode
+
+bits 64
+mb2_long_mode:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    xor ax, ax
+    mov fs, ax
+    mov gs, ax
+    mov rsp, boot_stack_top
+    and rsp, -16
+    xor rbp, rbp
+    mov edi, dword [rel mb2_info]  ; arg0: Multiboot2 information pointer
+    mov esi, dword [rel mb2_magic] ; arg1: Multiboot2 boot magic
+    call kernel_main
+.halt:
+    cli
+    hlt
+    jmp .halt
+
+align 8
+gdt64:
+    dq 0x0000000000000000
+    dq 0x00AF9A000000FFFF           ; 64-bit code
+    dq 0x00CF92000000FFFF           ; data
+    dq 0x00CFFA000000FFFF           ; user code (reserved for later)
+    dq 0x00CFF2000000FFFF           ; user data (reserved for later)
+gdt64_end:
+gdt64_pointer:
+    dw gdt64_end - gdt64 - 1
+    dd gdt64
+
+section .bss nobits alloc noexec write align=4096
+align 8
+mb2_magic: resd 1
+mb2_info:  resd 1
+align 4096
+boot_pml4: resb 4096
+boot_pdpt: resb 4096
+boot_pd:   resb 16384
+align 16
+boot_stack: resb 16384
+boot_stack_top:
