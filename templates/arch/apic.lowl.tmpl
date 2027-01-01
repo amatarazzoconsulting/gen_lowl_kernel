@@ -1,0 +1,82 @@
+// templates/arch/apic.lowl.tmpl
+// token: @@TICK_HZ@@
+static apic_on: u64=0
+static apic_x2: u64=0
+static lapic_base: u64=0
+static apic_timer_count: u64=0
+static ap_lapic_base: u64=0
+fn lapic_rd(off: u64) -> u64:
+    if apic_x2==1: return rdmsr64(0x800+(off>>4))
+    let p=(lapic_base+off) as mmio_ptr<u32>
+    return p[0] as u64
+fn lapic_wr(off: u64, val: u64):
+    if apic_x2==1:
+        wrmsr64(0x800+(off>>4),val)
+        return
+    let p=(lapic_base+off) as mmio_ptr<u32>
+    p[0]=val as u32
+fn apic_eoi():
+    if apic_on==1: lapic_wr(0xB0,0)
+fn apic_send_ipi(dest: u64, val: u64):
+    if apic_x2==1:
+        wrmsr64(0x830,(dest<<32)|val)
+        return
+    lapic_wr(0x310,dest<<24)
+    lapic_wr(0x300,val)
+fn ioapic_wr(reg: u64, val: u64):
+    let sel=acpi_ioapic_base as mmio_ptr<u32>
+    let win=(acpi_ioapic_base+0x10) as mmio_ptr<u32>
+    sel[0]=reg as u32
+    win[0]=val as u32
+fn ioapic_route(irq: u64, vec: u64, dest: u64):
+    ioapic_wr(0x10+irq*2,vec)
+    ioapic_wr(0x11+irq*2,dest<<24)
+fn apic_timer_calibrate():
+    // 10 ms gate via PIT channel 2; count LAPIC decrement across it
+    lapic_wr(0x3E0,3)
+    lapic_wr(0x380,0xFFFFFFFF)
+    let g=port_read8(0x61)
+    port_write8(0x61,g&0xFC)
+    port_write8(0x61,(g&0xFD)|1)
+    port_write8(0x43,0xB0)
+    port_write8(0x42,0x9C)
+    port_write8(0x42,0x2E)
+    let mut guard: u64=0
+    while (port_read8(0x61)&0x20)==0:
+        guard=guard+1
+        if guard>100000000: break
+    let cur=lapic_rd(0x390)
+    lapic_wr(0x320,0x10000)
+    let mut delta=0xFFFFFFFF-cur
+    if delta==0: delta=1000000
+    apic_timer_count=delta*100/@@TICK_HZ@@
+    if apic_timer_count==0: apic_timer_count=1
+fn apic_init():
+    if cpu_has_apic==0:
+        kprint("[apic] absent; PIC fallback\n")
+        return
+    let base=rdmsr64(0x1B)
+    if cpu_has_x2apic==1:
+        wrmsr64(0x1B,base|0xC00)
+        apic_x2=1
+    else:
+        wrmsr64(0x1B,base|0x800)
+    lapic_base=base&0xFFFFF000
+    if acpi_ready==1: lapic_base=acpi_lapic_base
+    ap_lapic_base=lapic_base
+    if apic_x2==0 and paging_enabled==1:
+        let mut ok=paging_map_page(kernel_pml4,lapic_base,lapic_base,PG_RW)
+        if acpi_ready==1:
+            ok=paging_map_page(kernel_pml4,acpi_ioapic_base,acpi_ioapic_base,PG_RW)
+        if ok==0: panic("apic: map failed")
+    apic_on=1
+    lapic_wr(0xF0,0x1FF)
+    apic_timer_calibrate()
+    lapic_wr(0x320,0x20020)
+    lapic_wr(0x3E0,3)
+    lapic_wr(0x380,apic_timer_count)
+    if acpi_ready==1:
+        for i in 0..24: ioapic_wr(0x10+i*2,0x10000)
+        ioapic_route(1,33,0)
+    kprint("[apic] up x2="); kprint_dec(apic_x2)
+    kprint(" timer="); kprint_dec(apic_timer_count); kprint("\n")
