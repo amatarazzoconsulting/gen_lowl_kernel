@@ -1,5 +1,135 @@
 // templates/fs/block.lowl.tmpl -- no tokens
+// Kinds: 1=nvme 2=ahci 3=virtio. 512-byte-sector contract preserved for old
+// callers. Writes require device-sector alignment (no RMW yet); unaligned
+// reads stage through the bounce buffer.
+struct BlockDev:
+    used: u64
+    kind: u64
+    id: u64
+    nsect: u64
+    secsz: u64
+    priv: u64
+    part_off: u64
+static block_devs: array<BlockDev, 32>
+static block_count: u64=0
+static block_bounce: u64=0
+fn block_register(kind: u64, id: u64, nsect: u64, secsz: u64, priv: u64) -> u64:
+    if block_count>=32: return 0
+    let d=&block_devs[block_count]
+    d.used=1; d.kind=kind; d.id=id; d.nsect=nsect; d.secsz=secsz
+    d.priv=priv; d.part_off=0
+    block_count=block_count+1
+    if block_bounce==0: block_bounce=dma_alloc_pages(16)
+    return 1
+fn block_find(id: u64) -> i64:
+    for i in 0..block_count:
+        if block_devs[i].id==id: return i as i64
+    return -1
+fn block_io(kind: u64, priv: u64, write: u64, lba: u64, buf: u64, n: u64) -> i64:
+    switch kind:
+        case 1:
+            if write==1: return nvme_xfer(0x01,lba,buf,n)
+            return nvme_xfer(0x02,lba,buf,n)
+        case 2: return ahci_xfer(write,lba,buf,n,priv)
+        case 3: return virtio_blk_io(write,lba,buf,n)
+        default: return -38
+fn block_rw(dev: u64, write: u64, lba: u64, buf: ptr<u8>, count: u64) -> i64:
+    let bi=block_find(dev)
+    if bi<0: return -19
+    let d=&block_devs[bi]
+    let factor=d.secsz/512
+    if factor==0: return -22
+    if write==1:
+        if (lba%factor)!=0 or (count%factor)!=0: return -22
+    let addr=buf as u64
+    let max_dev=65536/d.secsz
+    let mut done: u64=0
+    while done<count:
+        let sec_off=(lba+done)%factor
+        let mut n512=count-done
+        if n512>max_dev*factor: n512=max_dev*factor
+        let dev_lba=(lba+done+d.part_off)/factor
+        let mut dev_n=(sec_off+n512+factor-1)/factor
+        if dev_n>max_dev:
+            dev_n=max_dev
+            n512=dev_n*factor-sec_off
+        let direct=(write==1) or ((addr&4095)==0 and sec_off==0 and (n512%factor)==0)
+        let mut r: i64=0
+        if direct==true:
+            r=block_io(d.kind,d.priv,write,dev_lba,addr+done*512,dev_n)
+        else:
+            if block_bounce==0: return -12
+            if write==1: memcpy(block_bounce as ptr<u8>,(addr+done*512) as ptr<u8>,n512*512)
+            r=block_io(d.kind,d.priv,write,dev_lba,block_bounce,dev_n)
+            if r>0 and write==0:
+                memcpy((addr+done*512) as ptr<u8>,(block_bounce+sec_off*512) as ptr<u8>,n512*512)
+        if r<=0:
+            if done>0: return done as i64
+            return r
+        let mut got=(r as u64)*factor
+        if sec_off>0 and write==0:
+            if got>sec_off: got=got-sec_off
+            else: got=0
+        if got>n512: got=n512
+        if got==0: return done as i64
+        done=done+got
+    return done as i64
 fn block_read(dev: u64, lba: u64, buf: ptr<u8>, count: u64) -> i64:
-    return driver_read(dev,buf,count*512)
+    return block_rw(dev,0,lba,buf,count)
 fn block_write(dev: u64, lba: u64, buf: ptr<u8>, count: u64) -> i64:
-    return driver_write(dev,buf,count*512)
+    return block_rw(dev,1,lba,buf,count)
+fn block_stream_read(dev: u64, pos: u64, buf: ptr<u8>, len: u64) -> i64:
+    let lba=pos/512
+    let n=(len+511)/512
+    let r=block_read(dev,lba,buf,n)
+    if r<=0: return r
+    let off=pos%512
+    if off>0:
+        let mut got=(r as u64)-off
+        if got>len: got=len
+        for i in 0..got: buf[i]=buf[i+off]
+        return got as i64
+    if (r as u64)>len: return len as i64
+    return r
+fn block_stream_write(dev: u64, pos: u64, buf: ptr<u8>, len: u64) -> i64:
+    if (pos%512)!=0: return -22
+    return block_write(dev,pos/512,buf,(len+511)/512)
+fn block_scan_parts(id: u64):
+    if block_bounce==0: return
+    let r=block_read(id,0,block_bounce as ptr<u8>,1)
+    if r<512: return
+    let m=block_bounce as ptr<u8>
+    if m[510]!=0x55 or m[511]!=0xAA: return
+    let bidx=block_find(id) as u64
+    let mut i: u64=0
+    while i<4:
+        let e=446+i*16
+        let ty=m[e+4] as u64
+        if ty!=0 and ty!=0xEE:
+            let st=(block_bounce+e+8) as ptr<u32>
+            let sz=(block_bounce+e+12) as ptr<u32>
+            let mut ok=block_register(block_devs[bidx].kind,id+1+i,sz[0] as u64,block_devs[bidx].secsz,0)
+            block_devs[block_count-1].part_off=st[0] as u64
+        i=i+1
+    if m[450]==0xEE:
+        let r2=block_read(id,1,block_bounce as ptr<u8>,1)
+        if r2<512: return
+        let sig=block_bounce as ptr<u64>
+        if sig[0]!=0x5452415020494645: return
+        let ent_lba=(block_bounce+72) as ptr<u64>
+        let num=(block_bounce+80) as ptr<u32>
+        let esz=(block_bounce+84) as ptr<u32>
+        let mut n=num[0] as u64
+        if n>32: n=32
+        let r3=block_read(id,ent_lba[0],block_bounce as ptr<u8>,8)
+        if r3<512: return
+        let mut k: u64=0
+        while k<n:
+            let e=k*(esz[0] as u64)
+            let guid=(block_bounce+e) as ptr<u64>
+            if guid[0]!=0 or guid[1]!=0:
+                let first=(block_bounce+e+32) as ptr<u64>
+                let last=(block_bounce+e+40) as ptr<u64>
+                let mut ok=block_register(block_devs[bidx].kind,id+1+k,last[0]-first[0]+1,block_devs[bidx].secsz,0)
+                block_devs[block_count-1].part_off=first[0]
+            k=k+1
