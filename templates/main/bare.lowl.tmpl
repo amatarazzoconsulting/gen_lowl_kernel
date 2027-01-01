@@ -1,4 +1,5 @@
-// templates/main/bare.lowl.tmpl -- no tokens
+// templates/main/bare.lowl.tmpl
+// token: @@NET_POLL@@
     kprint("[drv] probed: "); kprint_dec(drivers_probe_all()); kprint("\n")
     drivers_start_all()
 @@ARCH_INIT@@
@@ -7,5 +8,6 @@
         let mut pid=schedule()
         tick()
         supervisor_tick()
+@@NET_POLL@@
         for spin in 0..1000: asm("pause")
     return 0
