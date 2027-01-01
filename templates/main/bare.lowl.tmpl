@@ -1,0 +1,11 @@
+// templates/main/bare.lowl.tmpl -- no tokens
+    kprint("[drv] probed: "); kprint_dec(drivers_probe_all()); kprint("\n")
+    drivers_start_all()
+@@ARCH_INIT@@
+    kprint("[ok] @@NAME@@ up\n")
+    while true:
+        let mut pid=schedule()
+        tick()
+        supervisor_tick()
+        for spin in 0..1000: asm("pause")
+    return 0
