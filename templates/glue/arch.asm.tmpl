@@ -66,6 +66,25 @@ lowl_arch_init:
     SET_GATE 14,isr_stub_14
     SET_GATE 32,isr_stub_32
     SET_GATE 33,isr_stub_33
+    SET_GATE 1,isr_stub_1
+    SET_GATE 2,isr_stub_2
+    SET_GATE 3,isr_stub_3
+    SET_GATE 4,isr_stub_4
+    SET_GATE 5,isr_stub_5
+    SET_GATE 7,isr_stub_7
+    SET_GATE 10,isr_stub_10
+    SET_GATE 11,isr_stub_11
+    SET_GATE 12,isr_stub_12
+    SET_GATE 16,isr_stub_16
+    SET_GATE 17,isr_stub_17
+    SET_GATE 18,isr_stub_18
+    SET_GATE 19,isr_stub_19
+    SET_GATE 20,isr_stub_20
+%assign v 40
+%rep 8
+    SET_GATE v,isr_stub_%[v]
+%assign v v+1
+%endrep
     mov rax,@@arch_idt@@
     mov [@@arch_idt_desc@@+2],rax
     mov word [@@arch_idt_desc@@],256*16-1
@@ -132,6 +151,25 @@ ISR_ERR 13
 ISR_ERR 14
 ISR_NOERR 32
 ISR_NOERR 33
+ISR_NOERR 1
+ISR_NOERR 2
+ISR_NOERR 3
+ISR_NOERR 4
+ISR_NOERR 5
+ISR_NOERR 7
+ISR_ERR 10
+ISR_ERR 11
+ISR_ERR 12
+ISR_NOERR 16
+ISR_ERR 17
+ISR_NOERR 18
+ISR_NOERR 19
+ISR_NOERR 20
+%assign v 40
+%rep 8
+ISR_NOERR v
+%assign v v+1
+%endrep
 isr_common:
     push rax
     push rbx
