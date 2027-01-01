@@ -1,0 +1,13 @@
+#!/bin/busybox sh
+# NEBULA/LOWL initramfs init (busybox platform)
+/bin/busybox mkdir -p /proc /sys /dev /tmp /newroot
+/bin/busybox mount -t proc     proc     /proc
+/bin/busybox mount -t sysfs    sysfs    /sys
+/bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || /bin/busybox mdev -s
+/bin/busybox hostname nebula
+/bin/busybox ifconfig lo 127.0.0.1 up
+echo "[init] busybox userland up on LOWL kernel"
+if [ -x /newroot/sbin/init ]; then
+    exec /bin/busybox switch_root /newroot /sbin/init
+fi
+exec /bin/busybox init
