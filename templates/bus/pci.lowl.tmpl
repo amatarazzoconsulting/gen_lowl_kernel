@@ -1,11 +1,11 @@
 // templates/bus/pci.lowl.tmpl -- no tokens
-fn pci_cfg_addr(bus: u64, dev: u64, fn: u64, off: u64) -> u32:
-    return (0x80000000|(bus<<16)|(dev<<11)|(fn<<8)|(off&0xFC)) as u32
-fn pci_read32(bus: u64, dev: u64, fn: u64, off: u64) -> u32:
-    port_write32(0xCF8,pci_cfg_addr(bus,dev,fn,off))
+fn pci_cfg_addr(bus: u64, dev: u64, func_num: u64, off: u64) -> u32:
+    return (0x80000000|(bus<<16)|(dev<<11)|(func_num<<8)|(off&0xFC)) as u32
+fn pci_read32(bus: u64, dev: u64, func_num: u64, off: u64) -> u32:
+    port_write32(0xCF8,pci_cfg_addr(bus,dev,func_num,off))
     return port_read32(0xCFC)
-fn pci_read16(bus: u64, dev: u64, fn: u64, off: u64) -> u16:
-    let v=pci_read32(bus,dev,fn,off&0xFC)
+fn pci_read16(bus: u64, dev: u64, func_num: u64, off: u64) -> u16:
+    let v=pci_read32(bus,dev,func_num,off&0xFC)
     return ((v>>((off&2)*8))&0xFFFF) as u16
 static pci_found: u64=0
 fn pci_enumerate():
