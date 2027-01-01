@@ -1,0 +1,46 @@
+// templates/fs/cpio.lowl.tmpl -- no tokens
+static cpio_path: array<u8, 256>
+fn cpio_hex8(p: ptr<u8>) -> u64:
+    let mut v: u64=0
+    for i in 0..8:
+        let c=p[i] as u64
+        let mut d: u64=0
+        if c>=48 and c<=57: d=c-48
+        elif c>=97 and c<=102: d=c-87
+        elif c>=65 and c<=70: d=c-55
+        v=(v<<4)|d
+    return v
+fn cpio_mkdirs(name: ptr<u8>, nl: u64):
+    for i in 0..nl:
+        if name[i]==47:
+            for j in 0..i: cpio_path[j]=name[j]
+            cpio_path[i]=0
+            let mut d=vfs_create((&cpio_path[0]) as string,1)
+fn cpio_mount(start: u64, len: u64):
+    let mut off: u64=0
+    let mut guard: u64=0
+    while off+110<=len and guard<4096:
+        guard=guard+1
+        let h=(start+off) as ptr<u8>
+        if h[0]!=48 or h[1]!=55 or h[2]!=48 or h[3]!=55 or h[4]!=48 or h[5]!=49: return
+        let mode=cpio_hex8((start+off+14) as ptr<u8>)
+        let fsz=cpio_hex8((start+off+54) as ptr<u8>)
+        let nsz=cpio_hex8((start+off+94) as ptr<u8>)
+        let name=(start+off+110) as ptr<u8>
+        let nl=nsz-1
+        if nl==10 and name[0]==84 and name[1]==82: return
+        let data=(off+110+nsz+3)&~7
+        cpio_mkdirs(name,nl)
+        let isdir=(mode&0xF000)==0x4000
+        if isdir==true:
+            let mut d=vfs_create(name as string,1)
+        else:
+            let fd=vfs_open(name,0x40)
+            if fd>=0:
+                let mut w=vfs_write(fd,(start+data) as ptr<u8>,fsz)
+                let mut c=vfs_close(fd)
+        off=(data+fsz+3)&~7
+fn cpio_mount_mb2():
+    if mb2_mod_end>mb2_mod_start:
+        kprint("[initramfs] mounting\n")
+        cpio_mount(mb2_mod_start,mb2_mod_end-mb2_mod_start)
