@@ -1,0 +1,83 @@
+// templates/fs/pipe.lowl.tmpl -- no tokens
+struct PipeBuf:
+    used: u64
+    data: u64
+    head: u64
+    tail: u64
+    cnt: u64
+    readers: u64
+    writers: u64
+static pipes: array<PipeBuf, 16>
+fn pipe_create() -> u64:
+    for i in 0..16:
+        if pipes[i].used==0:
+            let d=kalloc(4096)
+            if d==0: return 0xFFFFFFFFFFFFFFFF
+            pipes[i].used=1; pipes[i].data=d
+            pipes[i].head=0; pipes[i].tail=0; pipes[i].cnt=0
+            pipes[i].readers=1; pipes[i].writers=1
+            return i as u64
+    return 0xFFFFFFFFFFFFFFFF
+fn pipe_wake():
+    for i in 0..proc_count:
+        if proc_ptrs[i].state==PROC_WAITING: proc_ptrs[i].state=PROC_READY
+fn pipe_wait(idx: u64) -> u64:
+    let p=proc_ptrs[current]
+    p.state=PROC_WAITING
+    let mut pid=schedule()
+    return 1
+fn pipe_read(idx: u64, buf: ptr<u8>, len: u64, flags: u64) -> i64:
+    if idx>=16 or pipes[idx].used==0: return -9
+    let b=&pipes[idx]
+    let mut guard: u64=0
+    while b.cnt==0:
+        if b.writers==0: return 0
+        if (flags&0x800)!=0: return -11
+        let mut w=pipe_wait(idx)
+        guard=guard+1
+        if guard>1000: return -11
+    let mut r: u64=0
+    while r<len and b.cnt>0:
+        buf[r]=(b.data as ptr<u8>)[b.head]
+        b.head=(b.head+1)%4096
+        b.cnt=b.cnt-1
+        r=r+1
+    pipe_wake()
+    return r as i64
+fn pipe_write(idx: u64, buf: ptr<u8>, len: u64, flags: u64) -> i64:
+    if idx>=16 or pipes[idx].used==0: return -9
+    let b=&pipes[idx]
+    if b.readers==0: return -32
+    let mut r: u64=0
+    let mut guard: u64=0
+    while r<len:
+        if b.cnt==4096:
+            if b.readers==0: return -32
+            if (flags&0x800)!=0:
+                if r>0: return r as i64
+                return -11
+            let mut w=pipe_wait(idx)
+            guard=guard+1
+            if guard>1000: return -11
+        else:
+            let d=b.data as ptr<u8>
+            d[b.tail]=buf[r]
+            b.tail=(b.tail+1)%4096
+            b.cnt=b.cnt+1
+            r=r+1
+    pipe_wake()
+    return r as i64
+fn pipe_close(idx: u64, flags: u64):
+    if idx>=16: return
+    let b=&pipes[idx]
+    if (flags&1)!=0:
+        if b.writers>0: b.writers=b.writers-1
+    else:
+        if b.readers>0: b.readers=b.readers-1
+    if b.readers==0 and b.writers==0:
+        kfree(b.data)
+        b.used=0
+    pipe_wake()
+fn pipe_cnt(idx: u64) -> u64:
+    if idx>=16: return 0
+    return pipes[idx].cnt
