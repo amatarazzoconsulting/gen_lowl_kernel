@@ -10,4 +10,10 @@ static fb: Framebuffer
 fn fb_init():
     fb.addr=@@FB_ADDR@@; fb.width=@@FB_W@@; fb.height=@@FB_H@@
     fb.pitch=@@FB_W@@*(@@FB_BPP@@/8); fb.bpp=@@FB_BPP@@
+    if mb2_fb_addr!=0:
+        fb.addr=mb2_fb_addr; fb.width=mb2_fb_w; fb.height=mb2_fb_h
+        fb.pitch=mb2_fb_pitch; fb.bpp=mb2_fb_bpp
+        if paging_enabled==1:
+            let mut ok=paging_map_range(kernel_pml4,fb.addr,fb.addr,fb.pitch*fb.height,PG_RW)
+            if ok==0: panic("fb: map failed")
 fn fb_get() -> ptr<Framebuffer>: return &fb
