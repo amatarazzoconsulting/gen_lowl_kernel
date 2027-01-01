@@ -25,7 +25,7 @@ fn isr_dispatch(vec: u64, err: u64):
         asm("out 0x20, al")
     elif vec==14:
         asm("mov rax, cr2")
-        asm("mov @@cr2_tmp@@, rax")
+        asm("mov [rel cr2_tmp], rax")
         kprint("[pf] at "); kprint_hex(cr2_tmp); kprint("\n")
         panic("page fault")
     else:
