@@ -1,12 +1,13 @@
 // templates/main/kernel_main.lowl.tmpl
 // tokens: @@ENTRY_ATTR@@, @@NAME@@, @@VERSION@@, @@PROFILE@@, @@BOOT@@,
-//         @@IMPL@@, @@EXEC@@, @@TOOLVER@@, @@INIT_CALLS@@,
-//         @@DRIVERS_INIT@@, @@MAIN_BODY@@
+//         @@IMPL@@, @@EXEC@@, @@TOOLVER@@, @@KERNEL_MAIN_ARGS@@, @@MB2_PARSE@@,
+//         @@INIT_CALLS@@, @@DRIVERS_INIT@@, @@MAIN_BODY@@
 @@ENTRY_ATTR@@
-fn kernel_main() -> u32:
+fn kernel_main@@KERNEL_MAIN_ARGS@@ -> u32:
     serial_init()
     kprint("@@NAME@@ v@@VERSION@@ (@@PROFILE@@/@@BOOT@@/@@IMPL@@/@@EXEC@@) gen_lowl @@TOOLVER@@\n")
     mm_init()
+@@MB2_PARSE@@
     kprint("[mm] pages free: "); kprint_dec(mm_free_pages); kprint("\n")
     security_init(); services_init(); runtime_init()
 @@DISPLAY_INIT@@
