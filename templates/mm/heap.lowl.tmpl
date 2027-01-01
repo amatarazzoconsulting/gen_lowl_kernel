@@ -1,0 +1,79 @@
+// templates/mm/heap.lowl.tmpl
+// token: @@HEAP_MB@@
+// Header 32B: [0]=size [1]=free [2]=prev_free [3]=pad; free blocks carry a footer.
+static heap_base: u64=0
+static heap_size: u64=0
+static heap_ready: u64=0
+static heap_used_bytes: u64=0
+fn heap_set_footer(off: u64, sz: u64):
+    let f=(heap_base+off+32+sz-8) as ptr<u64>
+    f[0]=sz
+fn heap_init():
+    let bytes: u64=@@HEAP_MB@@*1048576
+    let a=mm_alloc_pages(bytes/4096)
+    if a==0: panic("heap: no contiguous run")
+    heap_base=a; heap_size=bytes; heap_ready=1
+    let h=a as ptr<u64>
+    h[0]=bytes-32; h[1]=1; h[2]=0; h[3]=0
+    heap_set_footer(0,bytes-32)
+fn kalloc(size: u64) -> u64:
+    if heap_ready==0: return 0
+    let mut need=(size+15)&~15
+    if need<32: need=32
+    let mut off: u64=0
+    while off<heap_size:
+        let h=(heap_base+off) as ptr<u64>
+        let sz=h[0]
+        if h[1]==1 and sz>=need:
+            if sz>=need+64:
+                let noff=off+32+need
+                let nh=(heap_base+noff) as ptr<u64>
+                nh[0]=sz-need-32; nh[1]=1; nh[2]=0; nh[3]=0
+                heap_set_footer(noff,nh[0])
+                h[0]=need
+            else:
+                need=sz
+                let noff=off+32+sz
+                if noff<heap_size:
+                    let nh=(heap_base+noff) as ptr<u64>
+                    nh[2]=0
+            h[1]=0
+            heap_used_bytes=heap_used_bytes+h[0]+32
+            return heap_base+off+32
+        off=off+32+sz
+    return 0
+fn kfree(addr: u64):
+    if addr==0 or heap_ready==0: return
+    let mut off=addr-32-heap_base
+    let h=(heap_base+off) as ptr<u64>
+    if h[1]==1: return
+    heap_used_bytes=heap_used_bytes-(h[0]+32)
+    h[1]=1
+    if h[2]==1 and off>=40:
+        let pf=(heap_base+off-8) as ptr<u64>
+        let psz=pf[0]
+        let poff=off-32-psz
+        let ph=(heap_base+poff) as ptr<u64>
+        if ph[1]==1:
+            ph[0]=ph[0]+32+h[0]
+            off=poff
+    let ch=(heap_base+off) as ptr<u64>
+    let mut noff=off+32+ch[0]
+    if noff<heap_size:
+        let nh=(heap_base+noff) as ptr<u64>
+        if nh[1]==1:
+            ch[0]=ch[0]+32+nh[0]
+            noff=off+32+ch[0]
+    heap_set_footer(off,ch[0])
+    if noff<heap_size:
+        let ah=(heap_base+noff) as ptr<u64>
+        ah[2]=1
+fn krealloc(addr: u64, size: u64) -> u64:
+    if addr==0: return kalloc(size)
+    let h=(addr-32) as ptr<u64>
+    if h[0]>=size: return addr
+    let n=kalloc(size)
+    if n==0: return 0
+    memcpy(n as ptr<u8>,addr as ptr<u8>,h[0])
+    kfree(addr)
+    return n
