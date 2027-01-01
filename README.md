@@ -1,6 +1,6 @@
 # gen_lowl
 
-[![Version](https://img.shields.io/badge/version-0.5.0-blue.svg)](https://github.com/amatarazzoconsulting/gen_lowl_kernel/releases)
+[![Version](https://img.shields.io/badge/version-0.6.0-blue.svg)](https://github.com/amatarazzoconsulting/gen_lowl_kernel/releases)
 [![Schema](https://img.shields.io/badge/schema-genlowl%2Fv1-2ea44f.svg)](#yaml-reference)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.8%2B-3776ab.svg?logo=python&logoColor=white)](https://www.python.org/)
@@ -13,9 +13,9 @@
 
 `gen_lowl` turns a declarative YAML definition into generated LOWL source and build artifacts. Bootability depends on the selected lane and remains unverified for the supplied bare-metal image path: it merges a hardware/use-case **profile**, validates the design, loads **external LOWL/NASM/C templates**, emits LOWL modules + NASM glue, drives the `lowlc` compiler and `nasm`/`ld`, runs self-tests, resolves sources, calls your component factories, and produces a signed, hash-manifested **bundle** ready for an image stage.
 
-It is the LOWL-native sibling of `gen_kernel`, and the orchestrator that ties together the rest of the ecosystem: **cppux / gen_desktop**, **GenContainer / gen_container**, **genetic_cipher / gcgen**, and **gen_webserver**.
+It is the LOWL-native sibling of `gen_kernel`, and the orchestrator that ties together the rest of the ecosystem: **ui / gen_desktop**, **GenContainer / gen_container**, **genetic_cipher / gcgen**, and **gen_webserver**.
 
-**v0.5.0 change:** templates are no longer embedded Python strings. The 36-file `templates/` tree is the source of truth for all emitted LOWL, NASM glue, C bridges, linker script, and GRUB config. `gen_lowl.py` is a pure orchestrator. Edit `templates/`, not `gen_lowl.py`.
+**v0.6.0 change:** added a BIOS flat-image glue contract, Multiboot2 ELF64 bootstrap/linker contract, configuration-driven module selection, build matrix, and reproducible artifact/boot-test reporting. The external `templates/` tree remains the source of truth for generated LOWL, NASM glue, C bridges, linker script, and GRUB configuration.
 
 ---
 
@@ -25,7 +25,7 @@ It is the LOWL-native sibling of `gen_kernel`, and the orchestrator that ties to
 - [How it works](#how-it-works)
 - [Templates](#templates)
   - [Resolution order](#resolution-order)
-  - [Tree (36 files)](#tree-36-files)
+  - [Tree (37 files)](#tree-37-files)
   - [Token substitution](#token-substitution)
   - [Tier status](#tier-status)
   - [Editing templates](#editing-templates)
@@ -34,8 +34,8 @@ It is the LOWL-native sibling of `gen_kernel`, and the orchestrator that ties to
 - [Install](#install)
 - [Quick start](#quick-start)
 - [Examples](#examples)
-  - [1. Minimal bootable kernel](#1-minimal-bootable-kernel)
-  - [2. Desktop with the native cppux shell](#2-desktop-with-the-native-cppux-shell)
+  - [1. Minimal kernel](#1-minimal-kernel)
+  - [2. Desktop with the native ui shell](#2-desktop-with-the-native-cppux-shell)
   - [3. Headless server — hybrid execution, JVM web tier](#3-headless-server--hybrid-execution-jvm-web-tier)
   - [4. Real-time AI robot (EDF + watchdog + telemetry)](#4-real-time-ai-robot-edf--watchdog--telemetry)
   - [5. Industrial machine — immutable /system, deny-by-default](#5-industrial-machine--immutable-system-deny-by-default)
@@ -107,7 +107,7 @@ Templates are **external files**. There is no embedded fallback: a missing templ
 3. `<script_dir>/templates` (default)
 4. `<cwd>/templates` (fallback)
 
-### Tree (36 files)
+### Tree (37 files)
 
 ```
 templates/
@@ -144,6 +144,8 @@ templates/
 ├── display/
 │   ├── fb.lowl.tmpl               🟢
 │   └── kms.lowl.tmpl              🟠
+├── input/
+│   └── input.lowl.tmpl            🟢
 ├── net/
 │   └── net.lowl.tmpl              🟠
 ├── personality/
@@ -163,7 +165,8 @@ templates/
 ├── link/
 │   └── link.ld.tmpl               🟢
 └── boot/
-    └── grub.cfg.tmpl              🟢
+    ├── grub.cfg.tmpl              🟢
+    └── multiboot2_entry.asm.tmpl  🟡
 ```
 
 ### Token substitution
@@ -251,7 +254,7 @@ make -C aurora.build run                                       # launch in QEMU
 
 ## Examples
 
-### 1. Minimal bootable kernel
+### 1. Minimal kernel
 
 ```yaml
 schema: genlowl/v1
@@ -265,13 +268,13 @@ target: {boot: long64, memory_mb: 16}
 python3 gen_lowl.py build tiny.yaml --templates ./templates
 ```
 
-### 2. Desktop with the native cppux shell
+### 2. Desktop with the native ui shell
 
 ```yaml
 schema: genlowl/v1
 name: aurora
 profile: desktop
-display: {server: cppux, fb: {width: 1920, height: 1080, bpp: 32}}
+display: {server: ui, fb: {width: 1920, height: 1080, bpp: 32}}
 kernel: {posix: true, bringup: full, preempt: true}
 ```
 
@@ -429,7 +432,7 @@ Root keys: `schema` (must be `genlowl/v1`), `name`, `version`, `profile`. User Y
 | Value | Intent |
 |---|---|
 | `minimal` | Smallest bootable kernel |
-| `desktop` | cppux shell, POSIX, hybrid exec |
+| `desktop` | ui shell, POSIX, hybrid exec |
 | `server` | Headless, strict quotas, VM-friendly |
 | `gaming` | Low-latency AOT, AVX, GPU slot |
 | `robot` | EDF real-time, watchdog, telemetry |
@@ -482,10 +485,11 @@ Each: `{kind, version, opt, entry}`. `kind` ∈ `native|llvm|msil|jvm`. Declares
 | `model` | `native` | `native` \| `linux_adapter` \| `windows_adapter` \| `hybrid` |
 | `devices[]` | list | See below |
 
-Each device: `{id, class, backend, io{base,irq}, mmio{base}, host_path, match}`.
+Each device: `{id, class, backend, transport, io{base,irq}, mmio{base}, host_path, match}`.
 
   * `class` ∈ `serial|block|net|gpu|input|bus`
   * `backend` ∈ `native|linux_adapter|windows_adapter` (defaults from `model`)
+  * `transport` ∈ `none|pci|virtio`; `virtio` selects the VirtIO template for supported device classes
   * `host_path` — host file/device for the hosted adapter bridge
   * `match` — PCI match hints (e.g. `{pci_vendor: "0x8086"}`)
 
@@ -493,7 +497,7 @@ Each device: `{id, class, backend, io{base,irq}, mmio{base}, host_path, match}`.
 
 | Key | Type / default | Description |
 |---|---|---|
-| `server` | `headless` | `cppux` \| `wayland` \| `x11` \| `headless` |
+| `server` | `headless` | `ui` \| legacy `cppux` \| `wayland` \| `x11` \| `headless` |
 | `fb` | `{width,height,bpp}` | Framebuffer descriptor (default 1024×768×32) |
 
 ### `security`
@@ -632,7 +636,7 @@ One abstract `DeviceDriver` vtable (`probe/start/stop/read/write/control`) with 
 `manifest.json` now also records the template root and the list of template files used:
 
 ```json
-"templates": {"root": "/path/to/templates", "files": ["core/runtime.lowl.tmpl", ...]}
+"templates": {"root": "templates/", "files": ["core/runtime.lowl.tmpl", ...]}
 ```
 
 ---
@@ -643,9 +647,10 @@ One abstract `DeviceDriver` vtable (`probe/start/stop/read/write/control`) with 
   * **Phase B** — VFS + block layer; ext2/FAT32 readers; POSIX wired to VFS.
   * **Phase C** — PCI/PCIe + virtio-blk/NVMe; finish the drvblob adapter path.
   * **Phase D** — full TCP/TLS (genetic_cipher); secure-boot verification; sandbox.
-  * **Phase E** — SMP/APIC; KMS + cppux hand-off; service supervisor.
+  * **Phase E** — SMP/APIC; KMS + ui hand-off; service supervisor.
   * **Runtime host** — the managed substrate so MSIL/JVM services execute.
-  * **v0.5.0** — ✅ external templates (36 files); `gen_lowl.py` is a pure orchestrator; missing template = hard error; `templates` command lists discovered files with tier labels.
+  * **v0.5.0** — external templates; missing template = hard error.
+  * **v0.6.0** — long64 glue is inside the BIOS-loaded image range; Multiboot2 has a real ELF64 entry/linker contract; module inclusion follows configuration; build matrix and artifact/boot-test reports added.
 
 ---
 
@@ -683,3 +688,69 @@ Run generator unit tests with `python3 -m unittest discover -s tests -v`.
 For `target.boot: long64`, LOWL's `-f flat` output already contains the BIOS boot sector and long-mode transition. Full bring-up builds also need the architecture glue. The generator now resolves the glue symbols against the compiled LOWL assembly, combines the glue into `kernel.flat.asm`, and assembles that single source as a flat binary. It does not attempt to link a separate ELF object into a flat binary. Minimal bring-up continues to assemble `kernel.asm` directly.
 
 Run `python3 -m unittest discover -s tests -v` for generator regression tests. `tests/verify_profiles.py --lowlc /path/to/lowlc.py --opt 0` checks all six built-in profiles through the hosted LOWL compilation lane. The current environment used for this update did not have NASM or QEMU, so a real bootable image has not yet been verified.
+
+## Bare-metal build and verification (v0.6.0)
+
+The factory has three x86-64 boot lanes:
+
+- `long64`: LOWL's BIOS disk-image entry (`-f flat`). The generated architecture glue is inserted **before** `image_end`, so the BIOS stage-1 sector includes it in `IMAGE_SECTORS`.
+- `multiboot2`: an ELF64 kernel with a Multiboot2 header, 32-bit protected-mode entry shim, 4 KiB-aligned page tables, long-mode transition, and a linker entry of `mb2_entry`.
+- `hosted`: a hosted ELF validation lane; it is not a bare-metal boot target.
+
+### Toolchain requirements
+
+- Python 3.8+ and PyYAML
+- LOWL `lowlc.py`
+- NASM
+- GNU `ld` (x86-64 ELF support)
+- QEMU `qemu-system-x86_64` for boot verification
+- Optional: `grub-file`, `grub-mkrescue`, and `xorriso` for additional Multiboot2/ISO checks
+
+### Build
+
+```sh
+python3 gen_lowl.py validate nebula.yaml
+python3 gen_lowl.py build nebula.yaml \
+  --lowlc ../lowl/lowlc.py --nasm nasm --ld ld \
+  --skip-factories -o out/nebula
+```
+
+For a reproducible manifest and build report, pin the source epoch:
+
+```sh
+SOURCE_DATE_EPOCH=1798675200 python3 gen_lowl.py build nebula.yaml \
+  --lowlc ../lowl/lowlc.py --nasm nasm --ld ld \
+  --skip-factories -o out/nebula
+```
+
+To request a bounded QEMU boot test (the kernel must print `[ok] NAME up` on serial):
+
+```sh
+python3 gen_lowl.py build nebula.yaml \
+  --lowlc ../lowl/lowlc.py --nasm nasm --ld ld \
+  --boot-test --qemu qemu-system-x86_64 --boot-timeout 10 \
+  --skip-factories -o out/nebula
+```
+
+The build writes `bundle/build-report.json`, `bundle/boot-test.json`, `manifest.json`, artifact SHA-384 hashes, and logs. A missing QEMU is recorded as `unavailable`; it is never reported as a passed boot.
+
+### Build matrix
+
+```sh
+python3 tools/build_matrix.py \
+  --definition nebula.yaml \
+  --lowlc ../lowl/lowlc.py \
+  --out out/build-matrix
+```
+
+The matrix checks hosted minimal, long64 minimal, long64 full with device selections, Multiboot2 minimal, and Multiboot2 full with device selections. It always emits and compiles LOWL. When NASM and `ld` are installed it also links each row; `--boot-test` requests QEMU verification.
+
+### Configuration-to-module selection
+
+- `fs.type`: only `ramfs` is currently implemented and accepted. Other values are rejected instead of silently generating RAMFS.
+- `display.server=headless`: omits framebuffer and KMS modules. `ui`, legacy `cppux`, `wayland`, and `x11` select the framebuffer provider; they do not build a user-space display server.
+- `net.enabled`, a network device, or a service with `net.*` capabilities selects the network module.
+- `block` devices select the block layer; `transport: virtio` selects the VirtIO template; GPU devices plus a non-headless display select KMS.
+- Device class/transport selection controls module inclusion, but non-serial native device bindings still use `StubDriver`. The network, VirtIO I/O, KMS, and SMP startup templates remain bring-up scaffolds and are explicitly reported as such.
+
+A successful LOWL compile is not equivalent to a linked image, and a linked image is not equivalent to a QEMU boot. The report records these stages separately.
