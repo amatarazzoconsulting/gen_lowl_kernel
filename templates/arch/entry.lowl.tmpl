@@ -11,25 +11,51 @@ static scratch_rsp: u64=0
 static tick_hz_div: u64=@@PIT_DIV@@
 static irq_ticks: u64=0
 static cr2_tmp: u64=0
+fn isr_eoi():
+    if apic_on==1:
+        apic_eoi()
+    else:
+        asm("mov al, 0x20")
+        asm("out 0x20, al")
+fn exc_name(vec: u64) -> string:
+    switch vec:
+        case 0: return "divide error"
+        case 6: return "invalid opcode"
+        case 8: return "double fault"
+        case 10: return "bad TSS"
+        case 11: return "segment not present"
+        case 12: return "stack fault"
+        case 13: return "general protection"
+        case 16: return "x87 fault"
+        case 17: return "alignment check"
+        case 18: return "machine check"
+        case 19: return "SIMD fault"
+        default: return "cpu exception"
 fn isr_dispatch(vec: u64, err: u64):
     if vec==32:
         irq_ticks=irq_ticks+1
         tick()
         need_resched=1
-        asm("mov al, 0x20")
-        asm("out 0x20, al")
+        isr_eoi()
     elif vec==33:
         let sc=port_read8(0x60)
         input_push(sc as u64)
-        asm("mov al, 0x20")
-        asm("out 0x20, al")
+        isr_eoi()
     elif vec==14:
         asm("mov rax, cr2")
         asm("mov [rel cr2_tmp], rax")
-        kprint("[pf] at "); kprint_hex(cr2_tmp); kprint("\n")
-        panic("page fault")
+        if vm_pf(cr2_tmp)==0:
+            kprint("[pf] pid "); kprint_dec(proc_ptrs[current].pid)
+            kprint(" at "); kprint_hex(cr2_tmp)
+            kprint(" err "); kprint_hex(err); kprint("\n")
+            panic("unhandled page fault")
+    elif vec>=40 and vec<64:
+        let mut handled=irq_dispatch(vec)
+        isr_eoi()
     else:
-        kprint("[exc] vec "); kprint_dec(vec); kprint("\n")
+        kprint("[exc] "); kprint(exc_name(vec))
+        kprint(" vec "); kprint_dec(vec)
+        kprint(" err "); kprint_hex(err); kprint("\n")
         panic("cpu exception")
 fn arch_init():
     kernel_stack_top=(&kernel_stack[0] as u64)+16384
