@@ -8,7 +8,8 @@ fn kernel_main() -> u32:
     kprint("@@NAME@@ v@@VERSION@@ (@@PROFILE@@/@@BOOT@@/@@IMPL@@/@@EXEC@@) gen_lowl @@TOOLVER@@\n")
     mm_init()
     kprint("[mm] pages free: "); kprint_dec(mm_free_pages); kprint("\n")
-    security_init(); services_init(); runtime_init(); fb_init()
+    security_init(); services_init(); runtime_init()
+@@DISPLAY_INIT@@
 @@INIT_CALLS@@
 @@DRIVERS_INIT@@
 @@MAIN_BODY@@
