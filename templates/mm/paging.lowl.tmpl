@@ -1,22 +1,133 @@
-// templates/mm/paging.lowl.tmpl -- no tokens
-// tier: generated, QEMU bring-up pending
+// templates/mm/paging.lowl.tmpl
+// tier: real 4-level walker + 2 MiB identity bootstrap; QEMU bring-up pending
 static paging_enabled: u64=0
 static kernel_pml4: u64=0
+static PG_P: u64=1
+static PG_RW: u64=2
+static PG_US: u64=4
+static PG_NX: u64=0x8000000000000000
+static invlpg_va: u64=0
+static cr3_val: u64=0
+struct VmRegion:
+    pid: u64
+    base: u64
+    len: u64
+    prot: u64
+static vm_regions: array<VmRegion, 64>
+static vm_region_count: u64=0
+fn pt_walk(root: u64, virt: u64, level: u64, alloc: u64) -> u64:
+    let mut cur=root
+    let mut lv: u64=4
+    while lv>level:
+        let shift=39-(4-lv)*9
+        let idx=(virt>>shift)&511
+        let t=cur as ptr<u64>
+        let mut e=t[idx]
+        if (e&PG_P)==0:
+            if alloc==0: return 0
+            let np=mm_alloc_page()
+            if np==0: return 0
+            memset(np as ptr<u8>,0,4096)
+            e=np|PG_P|PG_RW|PG_US
+            t[idx]=e
+        cur=e&0x000FFFFFFFFFF000
+        lv=lv-1
+    return cur
+fn paging_map_page(root: u64, virt: u64, phys: u64, flags: u64) -> u64:
+    let pt=pt_walk(root,virt,1,1)
+    if pt==0: return 0
+    let t=pt as ptr<u64>
+    t[(virt>>12)&511]=(phys&0x000FFFFFFFFFF000)|flags|PG_P
+    invlpg_va=virt
+    asm("call lowl_invlpg")
+    return 1
+fn paging_map_range(root: u64, virt: u64, phys: u64, len: u64, flags: u64) -> u64:
+    let mut off: u64=0
+    while off<len:
+        if paging_map_page(root,virt+off,phys+off,flags)==0: return 0
+        off=off+4096
+    return 1
+fn paging_unmap(root: u64, virt: u64):
+    let pt=pt_walk(root,virt,1,0)
+    if pt==0: return
+    let t=pt as ptr<u64>
+    t[(virt>>12)&511]=0
+    invlpg_va=virt
+    asm("call lowl_invlpg")
+fn paging_translate(root: u64, virt: u64) -> u64:
+    let pt=pt_walk(root,virt,1,0)
+    if pt==0: return 0
+    let t=pt as ptr<u64>
+    let e=t[(virt>>12)&511]
+    if (e&PG_P)==0: return 0
+    return (e&0x000FFFFFFFFFF000)|(virt&4095)
 fn paging_init():
     kernel_pml4=mm_alloc_page()
     if kernel_pml4==0: panic("no page for PML4")
     memset(kernel_pml4 as ptr<u8>,0,4096)
+    let pdpt=mm_alloc_page()
+    if pdpt==0: panic("no page for PDPT")
+    memset(pdpt as ptr<u8>,0,4096)
+    let r=kernel_pml4 as ptr<u64>
+    r[0]=pdpt|PG_P|PG_RW
+    let dp=pdpt as ptr<u64>
+    for i in 0..4:
+        let pd=mm_alloc_page()
+        if pd==0: panic("no page for PD")
+        memset(pd as ptr<u8>,0,4096)
+        dp[i]=pd|PG_P|PG_RW
+        let t=pd as ptr<u64>
+        for j in 0..512:
+            t[j]=((i as u64)*0x40000000+(j as u64)*0x200000)|PG_P|PG_RW|0x80
     paging_enabled=1
+    cr3_val=kernel_pml4
+    asm("call lowl_load_cr3")
+fn paging_activate(root: u64):
+    if root==0 or paging_enabled==0: return
+    cr3_val=root
+    asm("call lowl_load_cr3")
 fn address_space_new() -> u64:
     let root=mm_alloc_page()
     if root==0: return 0
     memset(root as ptr<u8>,0,4096)
+    let src=kernel_pml4 as ptr<u64>
+    let dst=root as ptr<u64>
+    dst[0]=src[0]
+    for i in 256..512: dst[i]=src[i]
     return root
 fn mmap_sys(addr: u64, len: u64, prot: u64) -> i64:
     let p=proc_ptrs[current]
     if cap_check(p.caps,CAP_MEM_MAP)==false: return -13
+    if vm_region_count>=64: return -12
+    let mut va=addr
+    if va==0: va=0x40000000+vm_region_count*0x1000000
     let pages=(len+4095)/4096
+    if p.page_root==0:
+        p.page_root=address_space_new()
+        if p.page_root==0: return -12
+    let mut flags: u64=PG_US
+    if (prot&2)!=0: flags=flags|PG_RW
+    if (prot&4)==0: flags=flags|PG_NX
     for i in 0..pages:
         let a=mm_alloc_for(p)
         if a==0: return -12
-    return addr as i64
+        memset(a as ptr<u8>,0,4096)
+        if paging_map_page(p.page_root,va+i*4096,a,flags)==0: return -12
+    vm_regions[vm_region_count].pid=p.pid
+    vm_regions[vm_region_count].base=va
+    vm_regions[vm_region_count].len=pages*4096
+    vm_regions[vm_region_count].prot=prot
+    vm_region_count=vm_region_count+1
+    return va as i64
+fn vm_pf(va: u64) -> u64:
+    if paging_enabled==0: return 0
+    let p=proc_ptrs[current]
+    for i in 0..vm_region_count:
+        if vm_regions[i].pid==p.pid and va>=vm_regions[i].base and va<vm_regions[i].base+vm_regions[i].len:
+            let mut flags: u64=PG_US
+            if (vm_regions[i].prot&2)!=0: flags=flags|PG_RW
+            let a=mm_alloc_for(p)
+            if a==0: return 0
+            memset(a as ptr<u8>,0,4096)
+            return paging_map_page(p.page_root,va&~4095,a,flags)
+    return 0
