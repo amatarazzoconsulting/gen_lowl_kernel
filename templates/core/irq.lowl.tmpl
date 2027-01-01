@@ -1,0 +1,34 @@
+// templates/core/irq.lowl.tmpl -- no tokens
+// Linux-style request_irq registry; kind-tagged dispatch (lowlc v2.1 has no fn pointers).
+static IRQ_NVME: u64=1
+static IRQ_WIFI: u64=2
+static IRQ_BT: u64=3
+static IRQ_XHCI: u64=4
+static IRQ_VIRTIO: u64=5
+static IRQ_AHCI: u64=6
+struct IrqEnt:
+    vec: u64
+    kind: u64
+    priv: u64
+    hits: u64
+static irq_tab: array<IrqEnt, 32>
+static irq_count: u64=0
+fn irq_register(vec: u64, kind: u64, priv: u64) -> u64:
+    if irq_count>=32: return 0
+    irq_tab[irq_count].vec=vec; irq_tab[irq_count].kind=kind
+    irq_tab[irq_count].priv=priv; irq_tab[irq_count].hits=0
+    irq_count=irq_count+1
+    return 1
+fn irq_dispatch(vec: u64) -> u64:
+    for i in 0..irq_count:
+        if irq_tab[i].vec==vec:
+            irq_tab[i].hits=irq_tab[i].hits+1
+            switch irq_tab[i].kind:
+                case 1: nvme_irq(); return 1
+                case 2: wifi_irq(); return 1
+                case 3: bt_irq(); return 1
+                case 4: xhci_irq(); return 1
+                case 5: virtio_irq(irq_tab[i].priv); return 1
+                case 6: ahci_irq(); return 1
+                default: return 1
+    return 0
