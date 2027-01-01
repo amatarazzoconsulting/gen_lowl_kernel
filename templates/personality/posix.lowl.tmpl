@@ -1,9 +1,12 @@
-// templates/personality/posix.lowl.tmpl -- no tokens
+// templates/personality/posix.lowl.tmpl
+// token: @@TICK_HZ@@
+static brk_cur: u64=0
 fn posix_syscall(num: u64, a1: u64, a2: u64, a3: u64) -> i64:
     let p=proc_ptrs[current]
     switch num:
         case 0:
             if cap_check(p.caps,CAP_FS_READ)==false: return -13
+            if a1>=1000: return sys_recvfrom(a1 as i64,a2 as ptr<u8>,a3,0)
             return vfs_read(a1 as i64,a2 as ptr<u8>,a3)
         case 1:
             if a1==1 or a1==2:
@@ -11,16 +14,85 @@ fn posix_syscall(num: u64, a1: u64, a2: u64, a3: u64) -> i64:
                 let buf=a2 as ptr<u8>
                 for i in 0..a3: kputc(buf[i])
                 return a3 as i64
+            if cap_check(p.caps,CAP_FS_WRITE)==false: return -13
+            if a1>=1000: return sys_sendto(a1 as i64,a2 as ptr<u8>,a3,0,0)
             return vfs_write(a1 as i64,a2 as ptr<u8>,a3)
         case 2:
             if cap_check(p.caps,CAP_FS_READ)==false: return -13
             return vfs_open(a1 as ptr<u8>,a2)
         case 3: return vfs_close(a1 as i64)
+        case 4: return vfs_stat(a1 as ptr<u8>,a2 as ptr<u8>)
+        case 5: return vfs_fstat(a1 as i64,a2 as ptr<u8>)
+        case 8: return vfs_lseek(a1 as i64,a2 as i64,a3)
         case 9: return mmap_sys(a1,a2,a3)
-        case 12: return -12
+        case 12:
+            if a1==0:
+                if brk_cur==0: brk_cur=kalloc(4096)
+                return brk_cur as i64
+            if a1>brk_cur:
+                let n=kalloc(a1-brk_cur)
+                if n==0: return -12
+            brk_cur=a1
+            return brk_cur as i64
+        case 16: return vfs_ioctl(a1 as i64,a2,a3)
+        case 22: return vfs_pipe(a1 as ptr<u64>,0)
         case 24:
-            let mut pid=schedule(); return 0
+            let mut pid=schedule()
+            return 0
+        case 32: return vfs_dup(a1 as i64)
+        case 33:
+            let mut c=vfs_close(a2 as i64)
+            return vfs_dup(a1 as i64)
+        case 35:
+            let ts=a1 as ptr<u64>
+            let until=tick_count+ts[0]*@@TICK_HZ@@+ts[1]*@@TICK_HZ@@/1000000000
+            while tick_count<until:
+                let mut pid2=schedule()
+            return 0
         case 39: return p.pid as i64
-        case 60: proc_exit(p.pid); let mut pid2=schedule(); return 0
         case 41: return sock_sys(a1,a2,a3)
+        case 42: return sys_connect(a1 as i64,a2,a3)
+        case 43: return sys_accept(a1 as i64,0)
+        case 44: return sys_sendto(a1 as i64,a2 as ptr<u8>,a3,0,0)
+        case 45: return sys_recvfrom(a1 as i64,a2 as ptr<u8>,a3,0)
+        case 48: return sys_shutdown(a1 as i64,a2)
+        case 49: return sys_bind(a1 as i64,a2,a3)
+        case 50: return sys_listen(a1 as i64,a2)
+        case 53: return ux_socketpair(a1,a2 as ptr<u64>)
+        case 60:
+            proc_exit(p.pid)
+            let mut pid3=schedule()
+            return 0
+        case 63:
+            let u=a1 as ptr<u8>
+            let sn="LOWL"
+            for i in 0..4: u[i]=sn[i] as u8
+            u[4]=0
+            let rel="@@VERSION@@"
+            let rl=str_len(rel)
+            for i in 0..rl: u[65+i]=rel[i] as u8
+            u[65+rl]=0
+            let mach="x86_64"
+            for i in 0..6: u[260+i]=mach[i] as u8
+            u[266]=0
+            return 0
+        case 72:
+            if a2==0: return vfs_dup(a1 as i64)
+            if a2==1: return files[a1].flags as i64
+            if a2==2:
+                files[a1].flags=a3
+                return 0
+            return -22
+        case 217: return vfs_getdents64(a1 as i64,a2 as ptr<u8>,a3)
+        case 228:
+            let ts2=a2 as ptr<u64>
+            ts2[0]=tick_count/@@TICK_HZ@@
+            ts2[1]=(tick_count%@@TICK_HZ@@)*1000000000/@@TICK_HZ@@
+            return 0
+        case 231:
+            proc_exit(p.pid)
+            let mut pid4=schedule()
+            return 0
+        case 288: return sys_accept(a1 as i64,a3)
+        case 293: return vfs_pipe(a1 as ptr<u64>,a2)
         default: return -38
